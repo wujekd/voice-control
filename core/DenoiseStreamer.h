@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -58,7 +59,8 @@ public:
     void setPlayheadFrame(std::int64_t frame);
 
     bool isComplete() const;
-    void waitUntilComplete(); // blocks; for the offline export pass
+    // Optional progress runs on the waiting thread, outside the audio worker.
+    void waitUntilComplete(const std::function<void(double)>& progress = {});
 
 private:
     void workerLoop();
