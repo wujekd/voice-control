@@ -71,9 +71,10 @@ ExportComponent::ExportComponent(const juce::File& sourceFile, bool sourceHasVid
         const juce::File out(pathEditor_.getText());
         if (out == juce::File()) return;
         const bool mux = resolvedFormat().muxVideo;
+        const bool h264 = mux && chooseFormatButton_.getToggleState();
         auto cb = onExport;
         closeDialog();
-        if (cb) cb(out, mux);
+        if (cb) cb(out, mux, h264);
     };
     addAndMakeVisible(exportButton_);
 

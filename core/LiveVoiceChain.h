@@ -6,6 +6,7 @@
 #include "EqSection.h"
 #include "LiveLimiter.h"
 #include "Presets.h"
+#include "SibilanceMeter.h"
 
 #include <atomic>
 #include <mutex>
@@ -39,7 +40,7 @@ public:
     int latencySamples() const { return limiter_.latencySamples(); }
     float fastCompReductionDb() const { return fastComp_.currentReductionDb(); }
     float glueCompReductionDb() const { return glueComp_.currentReductionDb(); }
-    float deEssReductionDb() const { return deEsser_.currentReductionDb(); }
+    SibilanceReading readSibilance(bool audible) { return sibilance_.read(audible); }
     float limiterReductionDb() const { return limiter_.currentReductionDb(); }
     double loudnessGainDb() const { return loudnessGainDb_.load(std::memory_order_relaxed); }
 
@@ -55,6 +56,7 @@ private:
     Compressor fastComp_;
     Compressor glueComp_;
     DeEsser deEsser_;
+    SibilanceMeter sibilance_;
     LiveLimiter limiter_;
 
     ChainParams active_;
@@ -66,6 +68,8 @@ private:
     std::atomic<double> inputLufs_ { 0.0 };
     std::atomic<bool> inputLufsValid_ { false };
     double loudnessGainLin_ = 1.0;
+    double currentGain_ = 1.0;
+    bool firstGain_ = true;
     std::atomic<double> loudnessGainDb_ { 0.0 };
 };
 

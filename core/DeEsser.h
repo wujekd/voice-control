@@ -3,6 +3,7 @@
 #include "AudioBuffer.h"
 #include "Biquad.h"
 
+#include <algorithm>
 #include <atomic>
 #include <vector>
 
@@ -27,16 +28,29 @@ public:
     void setPresenceThreshold(double presenceThresholdDb) {
         presenceThresholdDb_ = presenceThresholdDb;
     }
+    void setDetectorDriveDb(double db);
+    void setAmount(double amount) { amount_ = std::clamp(amount, 0.0, 2.0); }
+    void setExtraReduction(double db) { extraRangeDb_ = db; }
     void reset();
 
     void process(AudioBuffer& buffer);
     void process(float* const* channels, int numChannels, int numFrames);
 
-    float currentReductionDb() const { return meterReductionDb_.load(std::memory_order_relaxed); }
+    float requestedPeakDb() const { return meterReductionDb_.load(std::memory_order_relaxed); }
 
 private:
     std::vector<Biquad> lowpass_;     // one per channel, defines the band split
     std::vector<float> highScratch_;  // per-channel high band, preallocated
+    std::vector<Biquad> detector_, sibilanceShelf_, secondShelf_;
+    // Separate detector and audio filter states for brief upper-mid consonants.
+    std::vector<Biquad> burstDetector_, burstCut_, secondBurstCut_;
+    double burstPower_ = 0, backgroundPower_ = 0, burstMix_ = 0;
+    double baselineCoeff_ = 0, burstRelease_ = 0;
+    double detectorPowerGain_ = 1.0;
+    double amount_ = 1.0;
+    double extraRangeDb_ = 0.0;
+    double powerCoeff_ = 0.0, recoveryCoeff_ = 0.0;
+    double highPower_ = 0.0, fullPower_ = 0.0, extraDb_ = 0.0;
     double thresholdDb_ = -30.0;
     double presenceThresholdDb_ = -18.0;
     double ratio_ = 4.0;

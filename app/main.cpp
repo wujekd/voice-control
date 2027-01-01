@@ -1,7 +1,9 @@
+#include "ExportFile.h"
 #include "AudioBuffer.h"
 #include "FFmpeg.h"
 #include "Presets.h"
 #include "VoiceChain.h"
+#include "PitchDetector.h"
 #include "WavIo.h"
 
 #include <cstdio>
@@ -47,9 +49,9 @@ int main(int argc, char** argv) {
 
     try {
         namespace fs = std::filesystem;
-        const fs::path tmpDir = fs::temp_directory_path();
-        const fs::path rawWav = tmpDir / "vc_raw.wav";
-        const fs::path procWav = tmpDir / "vc_processed.wav";
+        vc::ExportFile exportFile(fs::absolute(output));
+        const auto rawWav = exportFile.scratch().parent_path() / "raw.wav";
+        const auto procWav = exportFile.scratch();
 
         vc::FFmpeg ffmpeg;
 
@@ -60,6 +62,8 @@ int main(int argc, char** argv) {
         vc::AudioBuffer audio = vc::readWav(rawWav.string());
         vc::ChainParams params = vc::paramsForPreset(preset);
         params.tone = tone;
+        if (tone != vc::Tone::Natural)
+            params.tonePitchHz = vc::tonePitchHz(vc::PitchDetector::detectFundamental(audio));
 
         vc::VoiceChain chain;
         chain.prepare(audio.sampleRate, audio.numChannels(), params);
@@ -72,13 +76,11 @@ int main(int argc, char** argv) {
         vc::writeWavFloat32(procWav.string(), audio);
 
         std::cout << "[3/4] Muxing enhanced audio back into video...\n";
-        ffmpeg.remux(input, procWav.string(), output);
+        ffmpeg.remux(input, procWav.string(), exportFile.staged().string());
+        exportFile.publish(false);
 
         std::cout << "[4/4] Done -> " << output << "\n";
 
-        std::error_code ec;
-        fs::remove(rawWav, ec);
-        fs::remove(procWav, ec);
     } catch (const std::exception& e) {
         std::cerr << "Error: " << e.what() << "\n";
         return 1;

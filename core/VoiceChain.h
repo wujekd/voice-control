@@ -30,7 +30,7 @@ public:
     double appliedLoudnessGainDb() const { return loudness_.lastAppliedGainDb(); }
     float fastCompReductionDb() const { return fastComp_.currentReductionDb(); }
     float glueCompReductionDb() const { return glueComp_.currentReductionDb(); }
-    float deEssReductionDb() const { return deEsser_.currentReductionDb(); }
+    float requestedDeEssPeakDb() const { return deEsser_.requestedPeakDb(); }
 
 private:
     ChainParams params_;

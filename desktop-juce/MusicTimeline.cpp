@@ -47,7 +47,8 @@ void MusicTimeline::setVoice(const juce::AudioBuffer<float>* voice, double sampl
 
 void MusicTimeline::setVoiceWaveformPeaks(const std::vector<float>* dryPeaks,
                                           const std::vector<float>* processedPeaks,
-                                          float displayGain) {
+                                          float displayGain, const std::vector<float>& dryRms) {
+    dryVoiceRms_ = dryRms;
     voiceWaveformGain_ = displayGain;
     const bool hasProcessed = processedPeaks != nullptr && !processedPeaks->empty();
     if (hasProcessed && !hadProcessedVoicePeaks_)
@@ -57,11 +58,13 @@ void MusicTimeline::setVoiceWaveformPeaks(const std::vector<float>* dryPeaks,
         voiceWaveformTransition_ = 1.0f;
     }
 
-    dryVoicePeaks_ = dryPeaks;
-    processedVoicePeaks_ = processedPeaks;
+    if (dryPeaks) dryVoicePeaks_ = *dryPeaks;
+    else dryVoicePeaks_.clear();
+    if (processedPeaks) processedVoicePeaks_ = *processedPeaks;
+    else processedVoicePeaks_.clear();
     if (hasProcessed)
         hadProcessedVoicePeaks_ = true;
-    repaint();
+    invalidateWaveform();
 }
 
 void MusicTimeline::setVoiceNoiseReduction(float amount01) {
@@ -69,7 +72,7 @@ void MusicTimeline::setVoiceNoiseReduction(float amount01) {
     if (std::abs(clamped - voiceNoiseReduction_) < 1e-4f)
         return;
     voiceNoiseReduction_ = clamped;
-    repaint();
+    invalidateWaveform();
 }
 
 void MusicTimeline::setClips(const std::vector<MusicClip>* clips, int selectedIndex) {
@@ -94,7 +97,7 @@ bool MusicTimeline::tickAnimation() {
     if (voiceWaveformTransition_ >= 1.0f)
         return false;
     voiceWaveformTransition_ = juce::jmin(1.0f, voiceWaveformTransition_ + 0.08f);
-    repaint();
+    invalidateWaveform();
     return voiceWaveformTransition_ < 1.0f;
 }
 
@@ -286,26 +289,66 @@ bool MusicTimeline::plusAt(juce::Point<float> p, double& seconds) const {
     return duration - cursor > 0.25;
 }
 
-void MusicTimeline::drawWaveformPeaks(juce::Graphics& g, juce::Rectangle<float> area,
-                                      const std::vector<float>& peaks, float alpha) {
-    if (peaks.empty() || alpha <= 0.01f)
-        return;
+// Cache only the voice lane. Moving the playhead need not redraw its gradient.
+void MusicTimeline::renderWaveform(int imageWidth, int height) {
+    waveform_ = juce::Image(juce::Image::ARGB, imageWidth, height, true);
+    juce::Image::BitmapData pixels(waveform_, juce::Image::BitmapData::writeOnly);
+    const auto count = dryVoicePeaks_.size();
+    const bool calibrated = intensity_.peaks.size() == count && intensity_.rms.size() == count;
+    const float wet = processedVoicePeaks_.size() == count
+        ? voiceNoiseReduction_ * voiceWaveformTransition_ : 0.0f;
+    const auto width = static_cast<std::size_t>(imageWidth);
+    const float mid = static_cast<float>(height) * 0.5f;
+    const float half = static_cast<float>(height) * 0.38f;
+    const auto colour = juce::Colour(0xff3fd6c4).interpolatedWith(juce::Colour(0xffa4acb8), bypassMix_);
+    const bool hasDryRms = dryVoiceRms_.size() == count;
+    const float strength = (1 - bypassMix_) * intensity_.intensity;
+    const float centreAlpha = 0.84f + 0.16f * strength;
+    for (std::size_t x = 0; x < width; ++x) {
+        // Keep short transients when several columns share one pixel.
+        const auto first = x * count / width;
+        const auto end = std::max(first + 1, (x + 1) * count / width);
+        float peak = 0, power = 0, dryPeak = 0, dryPower = 0;
+        for (auto i = first; i < end; ++i) {
+            const float dry = dryVoicePeaks_[i];
+            dryPeak = std::max(dryPeak, dry);
+            if (hasDryRms) dryPower += dryVoiceRms_[i] * dryVoiceRms_[i];
+            const float mixed = wet > 0 ? dry + wet * (processedVoicePeaks_[i] - dry) : dry;
+            if (calibrated) {
+                // The profiles already include the calibration blend. Apply
+                // only the relative change when the denoise knob moves.
+                const float anchor = processedVoicePeaks_.size() == count
+                    ? dry + intensity_.calibrationWet * (processedVoicePeaks_[i] - dry) : dry;
+                const float ratio = anchor > 1e-6f ? mixed / anchor : 1.0f;
+                peak = std::max(peak, intensity_.peaks[i] * ratio);
+                const float rms = intensity_.rms[i] * ratio;
+                power += rms * rms;
+            } else {
+                peak = std::max(peak, mixed * voiceWaveformGain_);
+            }
+        }
+        const float n = static_cast<float>(end - first);
+        const float processed = half * std::sqrt(std::min(1.0f, peak));
+        const float original = half * 0.68f * std::sqrt(std::min(1.0f, dryPeak));
+        const float outer = (1 - bypassMix_) * processed + bypassMix_ * original;
+        if (outer <= 0.0f) continue;
 
-    g.setColour(juce::Colour(0xff3fd6c4).withAlpha(alpha));
-    const float midY = area.getCentreY();
-    const float halfH = area.getHeight() * 0.38f;
-    const int width = std::max(1, static_cast<int>(area.getWidth()));
-
-    // Scale to the normalized (heard) level on a fixed reference, not each clip's
-    // own peak — so a quiet take and a loud take display at the level you hear,
-    // instead of both being auto-stretched to full height.
-    for (int x = 0; x < width; ++x) {
-        const int index = static_cast<int>(
-            static_cast<int64_t>(x) * static_cast<int64_t>(peaks.size()) / width);
-        const float raw = peaks[static_cast<std::size_t>(std::min(index, static_cast<int>(peaks.size()) - 1))];
-        const float peak = juce::jlimit(0.0f, 1.0f, raw * voiceWaveformGain_);
-        const float px = area.getX() + static_cast<float>(x);
-        g.drawVerticalLine(static_cast<int>(px), midY - peak * halfH, midY + peak * halfH);
+        // RMS sets the width of the bright centre. Increasing Intensity
+        // spreads that light outwards without moving the measured edge.
+        const float rms = half * std::sqrt(std::sqrt(power / n));
+        const float dryRms = half * 0.68f * std::sqrt(std::sqrt(dryPower / n));
+        const float inner = std::min(outer, (1 - bypassMix_) * rms + bypassMix_ * dryRms);
+        const float spread = (0.25f * outer + 0.75f * inner) * (0.62f + 0.72f * strength);
+        const float invSpread = 1.0f / std::max(0.5f, spread);
+        const int top = static_cast<int>(std::floor(mid - outer));
+        const int bottom = static_cast<int>(std::ceil(mid + outer));
+        for (int y = top; y < bottom; ++y) {
+            const float distance = std::abs(static_cast<float>(y) + 0.5f - mid);
+            const float coverage = std::clamp(outer + 0.5f - distance, 0.0f, 1.0f);
+            const float d = distance * invSpread;
+            const float alpha = 0.20f + (centreAlpha - 0.20f) / (1.0f + d * d);
+            pixels.setPixelColour(static_cast<int>(x), y, colour.withAlpha(alpha * coverage));
+        }
     }
 }
 
@@ -313,26 +356,12 @@ void MusicTimeline::drawWaveform(juce::Graphics& g, juce::Rectangle<float> area)
     g.setColour(juce::Colour(0xff303640));
     g.fillRoundedRectangle(area, 4.0f);
 
-    const bool hasDryPeaks = dryVoicePeaks_ != nullptr && !dryVoicePeaks_->empty();
-    const bool hasProcessedPeaks = processedVoicePeaks_ != nullptr && !processedVoicePeaks_->empty();
-    if (hasDryPeaks) {
-        if (!hasProcessedPeaks) {
-            drawWaveformPeaks(g, area, *dryVoicePeaks_, 1.0f);
-            return;
-        }
-        // Blend dry -> denoised by the noise-reduction amount, so the waveform
-        // shows what you hear: at 0% the full take (background and all), at 100%
-        // only the cleaned voice. voiceWaveformTransition_ eases the denoised
-        // peaks in when they first become available so it doesn't pop.
-        const float weight = juce::jlimit(0.0f, 1.0f, voiceNoiseReduction_)
-                           * juce::jlimit(0.0f, 1.0f, voiceWaveformTransition_);
-        const auto& dry = *dryVoicePeaks_;
-        const auto& proc = *processedVoicePeaks_;
-        const std::size_t n = std::min(dry.size(), proc.size());
-        std::vector<float> blended(n, 0.0f);
-        for (std::size_t i = 0; i < n; ++i)
-            blended[i] = (1.0f - weight) * dry[i] + weight * proc[i];
-        drawWaveformPeaks(g, area, blended, 1.0f);
+    if (!dryVoicePeaks_.empty()) {
+        const int width = std::max(1, juce::roundToInt(area.getWidth()));
+        const int height = std::max(1, juce::roundToInt(area.getHeight()));
+        if (waveform_.getWidth() != width || waveform_.getHeight() != height)
+            renderWaveform(width, height);
+        g.drawImageAt(waveform_, juce::roundToInt(area.getX()), juce::roundToInt(area.getY()));
         return;
     }
 

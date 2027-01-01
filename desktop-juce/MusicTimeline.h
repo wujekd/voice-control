@@ -3,6 +3,7 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 
 #include "MusicClip.h"
+#include "IntensityPreview.h"
 
 #include <functional>
 
@@ -21,11 +22,16 @@ public:
     void setVoice(const juce::AudioBuffer<float>* voice, double sampleRate);
     void setVoiceWaveformPeaks(const std::vector<float>* dryPeaks,
                                const std::vector<float>* processedPeaks,
-                               float displayGain = 1.0f);
+                               float displayGain, const std::vector<float>& dryRms);
+    void setBypassMix(float mix) { bypassMix_ = mix; invalidateWaveform(); }
     // Current noise-reduction blend (0 = dry, 1 = fully denoised). The displayed
     // voice waveform blends the dry and denoised peaks by this amount so it
     // tracks what you hear as the slider moves.
     void setVoiceNoiseReduction(float amount01);
+    void setIntensityPreview(vc::IntensityPreview preview) {
+        intensity_ = std::move(preview);
+        invalidateWaveform();
+    }
     void setClips(const std::vector<MusicClip>* clips, int selectedIndex);
     // When false, only the voice lane is drawn/interactive and the component is
     // expected to be sized to the voice lane alone (backing-music section folded).
@@ -58,9 +64,9 @@ private:
     bool fadeHandleAt(juce::Point<float> p, int& index, DragMode& mode) const;
     bool gainEnvelopeAt(juce::Point<float> p, int& index) const;
     bool plusAt(juce::Point<float> p, double& seconds) const;
+    void invalidateWaveform() { waveform_ = {}; repaint(); }
+    void renderWaveform(int width, int height);
     void drawWaveform(juce::Graphics& g, juce::Rectangle<float> area);
-    void drawWaveformPeaks(juce::Graphics& g, juce::Rectangle<float> area,
-                           const std::vector<float>& peaks, float alpha);
     void drawClipWaveform(juce::Graphics& g, const MusicClip& clip, juce::Rectangle<float> area);
     void drawClipFadeOverlay(juce::Graphics& g, const MusicClip& clip, juce::Rectangle<float> area, bool selected);
     void drawClipRemoveButton(juce::Graphics& g, juce::Rectangle<float> bounds);
@@ -68,8 +74,11 @@ private:
     void drawGapPluses(juce::Graphics& g);
 
     const juce::AudioBuffer<float>* voice_ = nullptr;
-    const std::vector<float>* dryVoicePeaks_ = nullptr;
-    const std::vector<float>* processedVoicePeaks_ = nullptr;
+    // Owned by the message thread while the engine loads another recording.
+    std::vector<float> dryVoicePeaks_, dryVoiceRms_, processedVoicePeaks_;
+    juce::Image waveform_;
+    float bypassMix_ = 0.0f;
+    vc::IntensityPreview intensity_;
     const std::vector<MusicClip>* clips_ = nullptr;
     double sampleRate_ = 48000.0;
     double playheadSeconds_ = 0.0;

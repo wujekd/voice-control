@@ -1,3 +1,4 @@
+#include "ExportFile.h"
 #include "ProcessingEngine.h"
 
 #include "Denoiser.h"           // vc::Denoiser::findDefaultModel
@@ -15,7 +16,7 @@
 #include <memory>
 
 namespace {
-constexpr int kAnalysisCacheVersion = 4;
+constexpr int kAnalysisCacheVersion = 7;
 
 bool extensionIsVideo(const juce::File& f) {
     static const juce::StringArray video { "mp4", "mov", "m4v", "mkv", "avi", "webm" };
@@ -66,6 +67,22 @@ std::vector<float> varToFloatVector(const juce::var& value) {
     return out;
 }
 
+vc::IntensityProfile readProfile(const juce::var& value) {
+    auto* obj = value.getDynamicObject();
+    if (!obj) return {};
+    return {varToFloatVector(obj->getProperty("peaks")),
+            varToFloatVector(obj->getProperty("rms")),
+            varToFloatVector(obj->getProperty("spectrumDb"))};
+}
+
+juce::var writeProfile(const vc::IntensityProfile& profile) {
+    auto obj = std::make_unique<juce::DynamicObject>();
+    obj->setProperty("peaks", floatVectorToVar(profile.peaks));
+    obj->setProperty("rms", floatVectorToVar(profile.rms));
+    obj->setProperty("spectrumDb", floatVectorToVar(profile.spectrumDb));
+    return juce::var(obj.release());
+}
+
 std::vector<double> varToDoubleVector(const juce::var& value) {
     std::vector<double> out;
     if (!value.isArray())
@@ -82,6 +99,7 @@ juce::var spectrumToVar(const vc::SpectrumResult& spectrum) {
     obj->setProperty("valid", spectrum.valid);
     obj->setProperty("sampleRate", spectrum.sampleRate);
     obj->setProperty("fftSize", spectrum.fftSize);
+    obj->setProperty("nearPeakFraction", spectrum.nearPeakFraction);
     obj->setProperty("binPower", doubleVectorToVar(spectrum.binPower));
     obj->setProperty("binDb", floatVectorToVar(spectrum.binDb));
     return juce::var(obj.release());
@@ -93,6 +111,7 @@ vc::SpectrumResult varToSpectrum(const juce::var& value) {
         out.valid = static_cast<bool>(obj->getProperty("valid"));
         out.sampleRate = static_cast<double>(obj->getProperty("sampleRate"));
         out.fftSize = static_cast<int>(obj->getProperty("fftSize"));
+        out.nearPeakFraction = static_cast<double>(obj->getProperty("nearPeakFraction"));
         out.binPower = varToDoubleVector(obj->getProperty("binPower"));
         out.binDb = varToFloatVector(obj->getProperty("binDb"));
         out.valid = out.valid && !out.binPower.empty() && !out.binDb.empty();
@@ -112,9 +131,11 @@ juce::AudioBuffer<float> ProcessingEngine::toJuce(const vc::AudioBuffer& src) {
     return out;
 }
 
-std::vector<float> ProcessingEngine::computeWaveformPeaks(const vc::AudioBuffer& src, int columns) {
+std::vector<float> ProcessingEngine::computeWaveformPeaks(const vc::AudioBuffer& src, int columns,
+                                                           std::vector<float>* rms) {
     const int n = std::max(1, columns);
     std::vector<float> peaks(static_cast<std::size_t>(n), 0.0f);
+    if (rms) rms->assign(peaks.size(), 0.0f);
     const std::size_t frames = src.numFrames();
     const int channels = src.numChannels();
     if (frames == 0 || channels <= 0)
@@ -127,14 +148,17 @@ std::vector<float> ProcessingEngine::computeWaveformPeaks(const vc::AudioBuffer&
             static_cast<std::size_t>(
                 static_cast<unsigned long long>(x + 1) * frames / static_cast<unsigned long long>(n)));
 
-        float peak = 0.0f;
+        float peak = 0.0f, power = 0.0f;
         for (std::size_t i = s0; i < std::min(frames, s1); ++i) {
             float mono = 0.0f;
             for (int ch = 0; ch < channels; ++ch)
                 mono += src.channels[static_cast<std::size_t>(ch)][i];
             mono /= static_cast<float>(channels);
             peak = std::max(peak, std::abs(mono));
+            if (rms) power += mono * mono;
         }
+        if (rms)
+            (*rms)[static_cast<std::size_t>(x)] = std::sqrt(power / static_cast<float>(s1 - s0));
         peaks[static_cast<std::size_t>(x)] = peak;
     }
     return peaks;
@@ -180,14 +204,22 @@ bool ProcessingEngine::applyAnalysisCacheState(const juce::var& state, const juc
     inputPeakDb_ = static_cast<double>(root->getProperty("inputPeakDb"));
     drySpectrum_ = varToSpectrum(root->getProperty("drySpectrum"));
     spectrum_ = varToSpectrum(root->getProperty("activeSpectrum"));
+    tonePitchHz_ = static_cast<double>(root->getProperty("tonePitchHz"));
     voiceFundamentalHz_ = static_cast<double>(root->getProperty("voiceFundamentalHz"));
-    hasIntensityRefs_ = root->hasProperty("intensityMinLoudnessRef")
+    // Older caches still supply pitch, denoised audio and Auto-EQ. Refresh
+    // only the two calibration renders if their display profiles are absent.
+    lowProfile_ = readProfile(root->getProperty("lowIntensityV2"));
+    highProfile_ = readProfile(root->getProperty("highIntensityV2"));
+    hasIntensityRefs_ = static_cast<bool>(root->getProperty("consonantEqRefsV1"))
+                     && lowProfile_.valid() && highProfile_.valid()
+                     && root->hasProperty("intensityMinLoudnessRef")
                      && root->hasProperty("intensityMaxLoudnessRef");
     if (hasIntensityRefs_) {
         intensityMinLoudnessRef_ = static_cast<double>(root->getProperty("intensityMinLoudnessRef"));
         intensityMaxLoudnessRef_ = static_cast<double>(root->getProperty("intensityMaxLoudnessRef"));
     }
     voiceProfileUsesDenoised_ = static_cast<bool>(root->getProperty("voiceProfileUsesDenoised"));
+    voiceWaveformRms_ = varToFloatVector(root->getProperty("voiceWaveformRms"));
     voiceWaveformPeaks_ = varToFloatVector(root->getProperty("voiceWaveformPeaks"));
     processedVoiceWaveformPeaks_ = varToFloatVector(root->getProperty("processedVoiceWaveformPeaks"));
 
@@ -230,12 +262,17 @@ juce::var ProcessingEngine::makeAnalysisCacheState() const {
     root->setProperty("inputPeakDb", inputPeakDb_);
     root->setProperty("drySpectrum", spectrumToVar(drySpectrum_));
     root->setProperty("activeSpectrum", spectrumToVar(spectrum_));
+    root->setProperty("tonePitchHz", tonePitchHz_);
     root->setProperty("voiceFundamentalHz", voiceFundamentalHz_);
     if (hasIntensityRefs_) {
+        root->setProperty("consonantEqRefsV1", true);
+        root->setProperty("lowIntensityV2", writeProfile(lowProfile_));
+        root->setProperty("highIntensityV2", writeProfile(highProfile_));
         root->setProperty("intensityMinLoudnessRef", intensityMinLoudnessRef_);
         root->setProperty("intensityMaxLoudnessRef", intensityMaxLoudnessRef_);
     }
     root->setProperty("voiceProfileUsesDenoised", voiceProfileUsesDenoised_);
+    root->setProperty("voiceWaveformRms", floatVectorToVar(voiceWaveformRms_));
     root->setProperty("voiceWaveformPeaks", floatVectorToVar(voiceWaveformPeaks_));
     root->setProperty("processedVoiceWaveformPeaks", floatVectorToVar(processedVoiceWaveformPeaks_));
     return juce::var(root.release());
@@ -245,7 +282,10 @@ void ProcessingEngine::setProjectAnalysisCache(const juce::var& state) {
     pendingProjectAnalysisCache_ = state;
 }
 
-void ProcessingEngine::setIntensityLoudnessRefs(double minRef, double maxRef) {
+void ProcessingEngine::setIntensityLoudnessRefs(double minRef, double maxRef,
+                                                vc::IntensityProfile low, vc::IntensityProfile high) {
+    lowProfile_ = std::move(low);
+    highProfile_ = std::move(high);
     intensityMinLoudnessRef_ = minRef;
     intensityMaxLoudnessRef_ = maxRef;
     hasIntensityRefs_ = true;
@@ -309,7 +349,7 @@ void ProcessingEngine::mixMusicInto(vc::AudioBuffer& dest, const std::vector<Mus
     }
 }
 
-bool ProcessingEngine::loadMedia(const juce::File& media, juce::String& error) {
+bool ProcessingEngine::loadMedia(const juce::File& media, juce::String& error, LoadProgress& progress) {
     // Stop any in-flight denoise from a previous file before original_ (which
     // the worker references) is replaced below.
     streamer_.stop();
@@ -320,6 +360,7 @@ bool ProcessingEngine::loadMedia(const juce::File& media, juce::String& error) {
         vc::FFmpeg ffmpeg;
         ffmpeg.extractAudio(media.getFullPathName().toStdString(),
                             temp.getFullPathName().toStdString());
+        progress.value = 70;
         original_ = vc::readWav(temp.getFullPathName().toStdString());
     } catch (const std::exception& e) {
         temp.deleteFile();
@@ -333,8 +374,15 @@ bool ProcessingEngine::loadMedia(const juce::File& media, juce::String& error) {
     afterJuce_ = beforeJuce_; // until processed
 
     const bool cacheLoaded = loadAnalysisCache(media);
+    progress.value = cacheLoaded ? LoadProgress::restoring : LoadProgress::analysis;
+    // Older projects have dry peaks only. Backfill RMS from the decoded
+    // samples without invalidating denoise, spectrum or calibration data.
+    if (!cacheLoaded || voiceWaveformRms_.size() != voiceWaveformPeaks_.size()) {
+        voiceWaveformPeaks_ = computeWaveformPeaks(original_, vc::IntensityProfile::columns,
+                                                   &voiceWaveformRms_);
+        if (cacheLoaded) saveAnalysisCache();
+    }
     if (!cacheLoaded) {
-        voiceWaveformPeaks_ = computeWaveformPeaks(original_, 2048);
         processedVoiceWaveformPeaks_.clear();
 
         // Measure input loudness once; the live chain uses it for its cached gain.
@@ -351,6 +399,7 @@ bool ProcessingEngine::loadMedia(const juce::File& media, juce::String& error) {
         // Analyse the dry whole-file spectrum immediately so the UI can show a
         // profile before denoise finishes. It is replaced with a denoised profile
         // by refreshVoiceProfileFromDenoised() once the background pass completes.
+        progress.value = 130;
         drySpectrum_ = vc::SpectrumAnalyzer::analyze(original_, 12);
         spectrum_ = drySpectrum_;
         voiceProfileUsesDenoised_ = false;
@@ -360,7 +409,9 @@ bool ProcessingEngine::loadMedia(const juce::File& media, juce::String& error) {
 
         // Estimate the fundamental from the dry signal as a stop-gap; the denoised
         // (speech-only) estimate replaces it once the background pass completes.
+        progress.value = 165;
         const auto pitch = vc::PitchDetector::detectFundamental(original_);
+        tonePitchHz_ = vc::tonePitchHz(pitch);
         voiceFundamentalHz_ = pitch.valid ? pitch.f0Hz : 0.0;
 
         autoEqBands_ = autoEqBands(0.6);
@@ -385,12 +436,16 @@ bool ProcessingEngine::loadMedia(const juce::File& media, juce::String& error) {
 
     // Otherwise run the neural denoise over the whole file now and wait for it.
     // The model is far faster than real time (~80x), so denoising the entire
-    // file takes ~1-2 s under the existing load spinner. Denoising once up front
+    // file takes ~1-2 s during loading. Denoising once up front
     // keeps preview/export deterministic and gives the UI complete dry/clean
     // layers before playback starts.
     if (!denoisedRestored) {
+        progress.value = LoadProgress::denoising;
         streamer_.start(original_, vc::Denoiser::findDefaultModel());
-        streamer_.waitUntilComplete();
+        streamer_.waitUntilComplete([&progress](double fraction) {
+            progress.value = LoadProgress::denoising + static_cast<int>(
+                fraction * (LoadProgress::equalizing - LoadProgress::denoising));
+        });
     }
 
     // If restored from disk it is already cached; otherwise we persist below.
@@ -401,7 +456,9 @@ bool ProcessingEngine::loadMedia(const juce::File& media, juce::String& error) {
     // no-op safely if the cache already supplied the profile or if the model was
     // unavailable (in which case voiceProfileUsesDenoised_ stays false and the
     // caller wires no denoised source, so playback is dry).
+    if (!voiceProfileUsesDenoised_) progress.value = LoadProgress::equalizing;
     refreshVoiceProfileFromDenoised();
+    if (!denoisedRestored) progress.value = 830;
     persistDenoisedAudioIfReady();
 
     processedReady_ = false;
@@ -417,6 +474,7 @@ void ProcessingEngine::clear() {
     afterJuce_.setSize(1, 1);
     afterJuce_.clear();
     voiceWaveformPeaks_.clear();
+    voiceWaveformRms_.clear();
     processedVoiceWaveformPeaks_.clear();
     processedReady_ = false;
     sourceFile_ = juce::File();
@@ -425,7 +483,10 @@ void ProcessingEngine::clear() {
     musicMasterGainDb_ = 0.0;
     spectrum_ = {};
     drySpectrum_ = {};
+    tonePitchHz_ = 0.0;
     voiceFundamentalHz_ = 0.0;
+    lowProfile_ = {};
+    highProfile_ = {};
     intensityMinLoudnessRef_ = 0.0;
     intensityMaxLoudnessRef_ = 0.0;
     hasIntensityRefs_ = false;
@@ -441,7 +502,7 @@ void ProcessingEngine::clear() {
 
 float ProcessingEngine::waveformDisplayGain() const {
     // Display target loudness; matches the chain's default normalization target.
-    constexpr double kDisplayTargetLufs = -16.0;
+    const double kDisplayTargetLufs = vc::fixedVoiceCleanupParams().targetLufs;
     // inputLufs_ is 0.0 until measured, and very low for silence — leave those at
     // unity so we never blow the display up.
     if (inputLufs_ >= -0.001 || inputLufs_ < -120.0)
@@ -492,8 +553,10 @@ bool ProcessingEngine::refreshVoiceProfileFromDenoised() {
     // Authoritative pitch from the speech-only buffer; keep the dry estimate if
     // the denoised pass can't find a confident fundamental.
     const auto pitch = vc::PitchDetector::detectFundamental(denoised);
-    if (pitch.valid)
+    if (pitch.valid) {
+        tonePitchHz_ = vc::tonePitchHz(pitch);
         voiceFundamentalHz_ = pitch.f0Hz;
+    }
 
     autoEqBands_ = autoEqBands(0.6);
     saveAnalysisCache();
@@ -624,7 +687,26 @@ void ProcessingEngine::setMusicMasterGainDb(double gainDb) {
     musicMasterGainDb_ = std::clamp(gainDb, -60.0, 6.0);
 }
 
-double ProcessingEngine::measureChainLoudness(const vc::ChainParams& params) const {
+void ProcessingEngine::updateIntensityPreview(vc::IntensityPreview& preview,
+                                               const vc::ChainParams& params, double amount) const {
+    if (!hasIntensityRefs_) {
+        preview = {};
+        return;
+    }
+    const auto full = vc::intensityCompensation(1.0, intensityMinLoudnessRef_, intensityMaxLoudnessRef_);
+    auto gain = [&](double lufs, double makeup) {
+        return vc::LoudnessNormalizer::gainFor(lufs, params.targetLufs, params.loudnessAmount,
+                                               params.inputCalibrationGainDb, makeup);
+    };
+    preview.update(lowProfile_, highProfile_, vc::intensityFraction(amount),
+                   gain(intensityMinLoudnessRef_, 0), gain(intensityMaxLoudnessRef_, full.makeupDb),
+                   sampleRate());
+    preview.calibrationWet = streamer_.modelReady()
+        ? static_cast<float>(vc::noiseReductionControlToBlend(vc::kCalibrationNoiseReduction)) : 0.0f;
+}
+
+double ProcessingEngine::measureChainLoudness(const vc::ChainParams& params,
+                                              vc::IntensityProfile& profile) const {
     if (original_.numFrames() == 0)
         return -std::numeric_limits<double>::infinity();
 
@@ -632,12 +714,16 @@ double ProcessingEngine::measureChainLoudness(const vc::ChainParams& params) con
     p.loudnessEnabled = false; // measure the level arriving at the loudness stage
     p.limiterEnabled = false;
 
-    // Measured at load before denoise is ready; the dry signal is a fine
-    // reference for the loudness-gain estimate.
-    vc::AudioBuffer copy = original_;
+    // Use the same input as default playback. Dry background noise can
+    // change compressor activity and bias both loudness references.
+    auto copy = streamer_.modelReady()
+        ? blendNoiseReduction(original_, streamer_.denoised(),
+                              vc::noiseReductionControlToBlend(vc::kCalibrationNoiseReduction))
+        : original_;
     vc::VoiceChain chain;
     chain.prepare(copy.sampleRate, copy.numChannels(), p);
     chain.process(copy);
+    profile = vc::IntensityProfile::measure(copy);
 
     vc::LoudnessNormalizer meter;
     meter.prepare(copy.sampleRate, 0.0);
@@ -677,38 +763,44 @@ void ProcessingEngine::process(const vc::ChainParams& params) {
 }
 
 bool ProcessingEngine::exportTo(const juce::File& output, const vc::ChainParams& params,
-                                bool muxVideo, juce::String& error) {
+                                bool muxVideo, bool h264, bool replace, juce::String& error) {
     if (!hasAudio()) {
         error = "No audio loaded.";
         return false;
     }
 
-    // Export needs the whole file denoised, not just the played region.
-    streamer_.waitUntilComplete();
-    process(params); // exact offline render with the chosen settings (incl. auto-EQ)
-
-    const bool outIsWav = output.getFileExtension().equalsIgnoreCase(".wav");
-    // For a WAV destination we can write directly; otherwise stage a temp WAV.
-    auto temp = outIsWav ? output : juce::File::createTempFile(".wav");
-
     try {
-        vc::writeWavFloat32(temp.getFullPathName().toStdString(), processed_);
-
-        vc::FFmpeg ffmpeg;
-        if (muxVideo) {
-            ffmpeg.remux(sourceFile_.getFullPathName().toStdString(),
-                         temp.getFullPathName().toStdString(),
-                         output.getFullPathName().toStdString());
-        } else if (!outIsWav) {
-            ffmpeg.encodeAudio(temp.getFullPathName().toStdString(),
-                               output.getFullPathName().toStdString());
+        namespace fs = std::filesystem;
+        const fs::path dest(output.getFullPathName().toStdString());
+        if (fs::exists(dest)) {
+            if (!replace || !fs::is_regular_file(dest) || fs::is_symlink(dest))
+                throw std::runtime_error("Choose a different export path.");
+            auto isInput = [&](const juce::String& path) {
+                const fs::path input(path.toStdString());
+                return fs::exists(input) && fs::equivalent(dest, input);
+            };
+            if (isInput(sourceFile_.getFullPathName()))
+                throw std::runtime_error("Cannot overwrite the original media.");
+            for (const auto& clip : musicClips_)
+                if (isInput(clip.sourcePath))
+                    throw std::runtime_error("Cannot overwrite a backing track.");
         }
-        // (audio source + WAV output: already written directly to `output`)
+        vc::ExportFile file(dest);
+        streamer_.waitUntilComplete();
+        process(params);
+        const bool wav = output.hasFileExtension("wav");
+        const auto render = wav ? file.staged() : file.scratch();
+        vc::writeWavFloat32(render.string(), processed_);
+        vc::FFmpeg ffmpeg;
+        if (muxVideo)
+            ffmpeg.remux(sourceFile_.getFullPathName().toStdString(),
+                         render.string(), file.staged().string(), h264);
+        else if (!wav)
+            ffmpeg.encodeAudio(render.string(), file.staged().string());
+        file.publish(replace);
     } catch (const std::exception& e) {
-        if (!outIsWav) temp.deleteFile();
         error = e.what();
         return false;
     }
-    if (!outIsWav) temp.deleteFile();
     return true;
 }

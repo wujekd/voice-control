@@ -46,6 +46,7 @@ public:
 private:
     // Lock the host window's height (non-resizable vertically) and floor its
     // width so controls never vanish.
+    int preferredContentHeight() const;
     void applyWindowConstraints();
     enum MenuItemIds {
         newProjectMenuId = 1,
@@ -92,7 +93,7 @@ private:
     void loadFile(const juce::File& file);
     void applyParamsLive();
     void doExport();
-    void performExport(juce::File out, bool muxVideo);
+    void performExport(juce::File out, bool muxVideo, bool h264, bool replace = false);
     void addMusicClip(double startSeconds = 0.0);
     double nextMusicClipStartSeconds() const;
     void removeSelectedMusicClip();
@@ -118,17 +119,12 @@ private:
     // Apply the persisted MusicSectionMode preference to the current UI state.
     void applyMusicSectionMode();
     void setMusicSectionMode(MusicSectionMode mode);
-    void openHelp();
-    void closeHelp();
-    void showKeyboardShortcuts();
+    void openHelp(bool shortcuts = false);
     void showAbout();
     void captureSectionChromeBaselines();
     void restoreSectionSliderChrome(juce::Slider& slider) const;
-    void updateEqView();
     void updateLiveSpectrum();
     void updateMusicSpectrum();
-    void requestProcessedSpectrumUpdate();
-    void startProcessedSpectrumUpdateIfNeeded();
     void newProject();
     void openProjectManager();
     void closeProjectManager();
@@ -155,6 +151,7 @@ private:
     void updateMainMenu();
     double currentDeviceRate() const;
     double currentIntensity() const;
+    vc::IntensityCompensation intensityCompensation() const;
 
     juce::StringArray getMenuBarNames() override;
     juce::PopupMenu getMenuForIndex(int topLevelMenuIndex, const juce::String& menuName) override;
@@ -172,6 +169,7 @@ private:
     double currentToneAmount() const;
     vc::ChainParams buildParams() const;
     void resetProDefaults();
+    void applyProPreset(const vc::ChainParams&);
 
     void timerCallback() override;
 
@@ -182,6 +180,7 @@ private:
 
     FileDropComponent dropArea_;
     SpectrumView spectrumView_;
+    juce::SmoothedValue<float> bypassMix_ { 0.0f };
     // Audio-output controls. They live on MainComponent (so device handling and
     // project state stay here) but are re-parented into the settings window's
     // "Audio" tab while it is open.
@@ -190,10 +189,8 @@ private:
     juce::ComboBox outputDeviceBox_;
     std::unique_ptr<juce::DialogWindow> projectManagerWindow_;
     std::unique_ptr<juce::DialogWindow> settingsWindow_;
-    std::unique_ptr<juce::DialogWindow> helpWindow_;
     // Drives every setTooltip(...) in the UI; must outlive the controls.
     juce::TooltipWindow tooltipWindow_;
-    juce::TextButton helpButton_ { "?" }; // opens the user guide
     bool followSystemDefault_ = true;
     bool updatingDevice_ = false; // re-entrancy guard for device changes
     // App-wide dark/green look, installed as the default LookAndFeel so every
@@ -224,6 +221,10 @@ private:
     juce::Slider fastThresholdSlider_, fastRatioSlider_, glueThresholdSlider_, glueRatioSlider_, targetPreChainSlider_;
     juce::Label deEssFreqLabel_, deEssThresholdLabel_, deEssPresenceLabel_, deEssRatioLabel_, deEssRangeLabel_;
     juce::Slider deEssFreqSlider_, deEssThresholdSlider_, deEssPresenceSlider_, deEssRatioSlider_, deEssRangeSlider_;
+    juce::Label lowCutLabel_, lowEqLabel_, extraEssLabel_, essAmountLabel_, essReleaseLabel_;
+    juce::Slider lowCutSlider_, lowEqSlider_, extraEssSlider_, essAmountSlider_, essReleaseSlider_;
+    juce::Slider meterEssSlider_, outputMatchSlider_;
+    juce::TextButton softSpeechButton_ { "Soft speech" };
     juce::TextButton resetProButton_ { "Reset" };
     juce::TextButton playButton_ { "Play" };
     juce::TextButton listenButton_; // toggles Original vs Enhanced output
@@ -282,13 +283,14 @@ private:
     bool sectionChromeBaselinesCaptured_ = false;
     void applyMusicClipOverlapCrossfades(int draggedIndex);
     bool analyzingMedia_ = false;
+    LoadProgress loadProgress_;
     juce::TextButton exportButton_ { "Export" };
     UtilityIconButton projectsButton_ { "Projects", UtilityIconButton::Icon::Projects };
     UtilityIconButton settingsButton_ { "Settings", UtilityIconButton::Icon::Settings };
     juce::Label statusLabel_;
 
-    CompMeter compMeter_ { "Comp", 12.0f, juce::Colour(0xff2dd4bf), juce::Colour(0xff58b8e8) };
-    GrMeter deEssMeter_ { "De-ess", 10.0f, juce::Colour(0xffe0c050) };
+    StackedMeter compMeter_ { "Comp", 12.0f, juce::Colour(0xff2dd4bf), juce::Colour(0xff58b8e8) };
+    StackedMeter deEssMeter_ { "De-ess", 18.0f, juce::Colour(0xffe0c050), juce::Colour(0xffff9966) };
     GrMeter limiterMeter_ { "Limiter", 5.0f, juce::Colour(0xffe85858) };
     VuMeter vuMeter_ { "Output" };
 
@@ -296,11 +298,7 @@ private:
     juce::ProgressBar progressBar_ { progress_ };
 
     std::thread worker_;
-    std::thread spectrumWorker_;
     std::atomic<bool> busy_ { false };
-    std::atomic<bool> spectrumWorkerRunning_ { false };
-    std::atomic<int> processedSpectrumRequest_ { 0 };
-    std::atomic<int> processedSpectrumRendered_ { 0 };
     std::unique_ptr<juce::FileChooser> musicChooser_;
     juce::File currentProjectFile_;
     bool projectDirty_ = false;
@@ -317,10 +315,6 @@ private:
     vc::SpectrumResult liveResult_;
     std::vector<float> musicDb_;     // fftSize/2, smoothed (backing music)
     vc::SpectrumResult musicResult_;
-
-    // Measured once during file analysis and interpolated for live preview.
-    double intensityMinLoudnessRef_ = 0.0;
-    double intensityMaxLoudnessRef_ = 0.0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MainComponent)
 };

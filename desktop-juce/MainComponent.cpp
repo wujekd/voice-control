@@ -1,5 +1,6 @@
 #include "MainComponent.h"
 #include "Theme.h"
+#include "LoudnessNormalizer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -9,13 +10,12 @@ namespace {
 constexpr int kDefaultWindowWidth = 850;
 constexpr int kMinWindowWidth = 850;
 constexpr int kOuterMargin = 16;
-constexpr int kBottomBreathingRoom = 0;
 constexpr int kSpectrumHeight = 102;
 constexpr int kWaveformSectionGap = 4;               // EQ↔voice and voice↔music
 constexpr int kVoiceLaneHeight = 96;
 constexpr int kMusicLaneHeight = 88;
 constexpr int kTimelineHeight = kVoiceLaneHeight + kWaveformSectionGap + kMusicLaneHeight;
-constexpr int kMeterRowHeight = 22;
+constexpr int kMeterRowHeight = 28;
 constexpr int kMeterPanelPadTop = 5;
 constexpr int kMeterPanelPadBottom = 3;
 constexpr int kMeterColGap = 18;
@@ -26,8 +26,7 @@ constexpr int kMetersBottomGap = 6;
 constexpr int kButtonColWidth = 100;
 constexpr int kControlSectionGap = 3;
 constexpr int kConnectorWidth = 21;
-constexpr int kMusicToggleBarHeight = 26;            // "Add background music" bar
-constexpr int kBottomRowHeight = 18;                 // progress + help row
+constexpr int kMusicToggleBarHeight = 22;            // "Add background music" bar
 constexpr int kMusicSlotWidth = 80;
 constexpr int kMusicSideColWidth = kMusicSlotWidth * 3; // three pot slots per side
 constexpr int kMusicControlsHeight = 116;            // background-music controls row
@@ -45,24 +44,18 @@ constexpr int kVisualPanelPadding = 6; // inset for spectrum + waveform frame
 constexpr int kCommonWindowHeight = kOuterMargin * 2
     + kMetersSectionHeight + kMetersBottomGap          // meters + gap below
     + (kMainControlsHeight + 8)                      // main controls
-    + kSpectrumHeight + kWaveformSectionGap          // spectrum + gap to voice lane
-    + kBottomBreathingRoom;
-// Voice only: timeline shows the voice lane and nothing music-related at all
-// (the "Always off" preference).
+    + kSpectrumHeight + kWaveformSectionGap;
 constexpr int kVoiceOnlyWindowHeight = kCommonWindowHeight
-    + (kVoiceLaneHeight + 8 + kVisualPanelPadding * 2)
-    + kBottomRowHeight;
+    + kVoiceLaneHeight + kVisualPanelPadding * 2;
 // Collapsed: voice-lane-only timeline plus the slim disclosure bar.
 constexpr int kCollapsedWindowHeight = kVoiceOnlyWindowHeight
-    - kBottomRowHeight
-    + (kMusicToggleBarHeight + 8);
+    + kWaveformSectionGap + kMusicToggleBarHeight;
 // Expanded: full timeline (voice + music lanes) and the controls row. The
 // disclosure bar disappears entirely — a small "Hide" button in the section
 // header takes over, so no vertical space is wasted on a full-width bar.
 constexpr int kExpandedWindowHeight = kCommonWindowHeight
     + (kTimelineHeight + 8 + kVisualPanelPadding * 2)
-    + (kMusicControlsHeight + 8)
-    + kBottomRowHeight;
+    + kMusicControlsHeight;
 
 juce::File appDataDir() {
     auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
@@ -151,22 +144,6 @@ public:
     void closeButtonPressed() override { if (onClose) onClose(); }
 };
 
-// Scrollable body for the User Guide window; keeps the editor inset on resize.
-class HelpContent : public juce::Component {
-public:
-    void setBody(std::unique_ptr<juce::TextEditor> body) {
-        body_ = std::move(body);
-        addAndMakeVisible(*body_);
-        resized();
-    }
-    void resized() override {
-        if (body_ != nullptr)
-            body_->setBounds(getLocalBounds().reduced(12));
-    }
-private:
-    std::unique_ptr<juce::TextEditor> body_;
-};
-
 const juce::Colour kSectionOffText { 0xff5c636d };
 const juce::Colour kSectionOffTextReadable { 0xff9aa3ad };
 constexpr float kSectionDisabledLabelAlpha = 0.45f;
@@ -195,10 +172,11 @@ void MainComponent::EncoderLookAndFeel::drawRotarySlider(
     float rotaryStartAngle, float rotaryEndAngle, juce::Slider& slider) {
     const bool compact = compactSliders_.count(&slider) > 0;
     const bool softOff = !slider.isEnabled() && softDisabledSliders_.count(&slider) > 0;
-    const float inset = compact ? 4.0f : 9.0f;
-    const float strokeWidth = compact ? 3.5f : 6.0f;
-    const float radiusTrim = compact ? 3.0f : 7.0f;
-    const float markerRadius = compact ? 3.0f : 4.5f;
+    const bool mini = height <= 28 && slider.getTextBoxPosition() == juce::Slider::NoTextBox;
+    const float inset = mini ? 2.0f : compact ? 4.0f : 9.0f;
+    const float strokeWidth = mini ? 2.2f : compact ? 3.5f : 6.0f;
+    const float radiusTrim = mini ? 1.5f : compact ? 3.0f : 7.0f;
+    const float markerRadius = mini ? 1.7f : compact ? 3.0f : 4.5f;
 
     const auto bounds = juce::Rectangle<float>((float) x, (float) y, (float) width, (float) height)
         .reduced(inset);
@@ -380,13 +358,12 @@ MainComponent::MainComponent() {
     toneSlider_.onValueChange = [this, updateToneLabel] {
         updateToneLabel();
         applyParamsLive();
-        updateEqView();
     };
     addAndMakeVisible(toneSlider_);
     updateToneLabel();
 
     noiseReductionSlider_.setRange(0.0, 100.0, 1.0);
-    noiseReductionSlider_.setValue(75.0, juce::dontSendNotification);
+    noiseReductionSlider_.setValue(vc::kCalibrationNoiseReduction * 100.0, juce::dontSendNotification);
     styleMainKnob(noiseReductionSlider_, neuralKnobLnf_);
     noiseReductionSlider_.onValueChange = [this] {
         applyParamsLive();
@@ -395,12 +372,11 @@ MainComponent::MainComponent() {
     };
     addAndMakeVisible(noiseReductionSlider_);
 
-    strengthSlider_.setRange(10.0, 100.0, 1.0);
-    strengthSlider_.setValue(10.0, juce::dontSendNotification);
+    strengthSlider_.setRange(vc::kMinimumIntensity * 100.0, 100.0, 1.0);
+    strengthSlider_.setValue(vc::kMinimumIntensity * 100.0, juce::dontSendNotification);
     styleMainKnob(strengthSlider_, intensityKnobLnf_);
     strengthSlider_.onValueChange = [this] {
         applyParamsLive();
-        updateEqView();
         signalConnector_.repaint();
     };
     addAndMakeVisible(strengthSlider_);
@@ -414,6 +390,16 @@ MainComponent::MainComponent() {
         slider.onValueChange = [this] { applyParamsLive(); };
     };
 
+    lowCutLabel_.setText("Low cut", juce::dontSendNotification);
+    lowEqLabel_.setText("Low EQ cuts", juce::dontSendNotification);
+    essAmountLabel_.setText("Amount", juce::dontSendNotification);
+    essReleaseLabel_.setText("Release", juce::dontSendNotification);
+    essAmountSlider_.setTooltip("Controls consonant bursts, split-band de-essing and Extra S");
+    essReleaseSlider_.setTooltip("Main release time. Extra S uses five sixths of this time.");
+    extraEssLabel_.setText("Extra S", juce::dontSendNotification);
+    lowEqSlider_.setTooltip("Strength of automatic EQ cuts below 500 Hz");
+    extraEssSlider_.setTooltip("Additional high shelf reduction on sibilant sounds");
+    softSpeechButton_.setTooltip("Keep more body, ease compression and tame strong S sounds");
     fastThresholdLabel_.setText("Peak Thr", juce::dontSendNotification);
     fastRatioLabel_.setText("Peak Ratio", juce::dontSendNotification);
     glueThresholdLabel_.setText("Glue Thr", juce::dontSendNotification);
@@ -426,6 +412,11 @@ MainComponent::MainComponent() {
     deEssRangeLabel_.setText("Range", juce::dontSendNotification);
 
     const auto defaults = vc::fixedVoiceCleanupParams();
+    configureProSlider(lowCutSlider_, 30, 150, 1, defaults.highpassHz, " Hz");
+    configureProSlider(lowEqSlider_, 0, 100, 1, defaults.lowCutScale * 100, "%");
+    configureProSlider(essAmountSlider_, 0, 200, 1, defaults.deEssAmount * 100, "%");
+    configureProSlider(essReleaseSlider_, 5, 150, 1, defaults.deEssReleaseMs, " ms");
+    configureProSlider(extraEssSlider_, 0, 8, 0.5, defaults.extraDeEssDb, " dB");
     configureProSlider(fastThresholdSlider_, -36.0, -6.0, 0.5, defaults.fastCompThresholdDb, " dB");
     configureProSlider(fastRatioSlider_, 2.0, 20.0, 0.5, defaults.fastCompRatio, ":1");
     configureProSlider(glueThresholdSlider_, -36.0, -6.0, 0.5, defaults.glueCompThresholdDb, " dB");
@@ -438,19 +429,21 @@ MainComponent::MainComponent() {
     configureProSlider(deEssRangeSlider_, 0.0, 18.0, 0.5, defaults.deEssRangeDb, " dB");
 
     for (auto* label : { &fastThresholdLabel_, &fastRatioLabel_, &glueThresholdLabel_, &glueRatioLabel_,
-                         &targetPreChainLabel_, &deEssFreqLabel_, &deEssThresholdLabel_,
+                         &lowCutLabel_, &lowEqLabel_, &extraEssLabel_, &essAmountLabel_, &essReleaseLabel_, &targetPreChainLabel_, &deEssFreqLabel_, &deEssThresholdLabel_,
                          &deEssPresenceLabel_, &deEssRatioLabel_, &deEssRangeLabel_ }) {
         label->setFont(juce::Font(juce::FontOptions(10.0f)));
         label->setJustificationType(juce::Justification::centred);
     }
     for (auto* slider : { &fastThresholdSlider_, &fastRatioSlider_, &glueThresholdSlider_,
-                          &glueRatioSlider_, &targetPreChainSlider_, &deEssFreqSlider_,
+                          &glueRatioSlider_, &lowCutSlider_, &lowEqSlider_, &extraEssSlider_, &essAmountSlider_, &essReleaseSlider_, &targetPreChainSlider_, &deEssFreqSlider_,
                           &deEssThresholdSlider_, &deEssPresenceSlider_, &deEssRatioSlider_,
                           &deEssRangeSlider_ }) {
         encoderLookAndFeel_.markCompact(*slider);
         slider->setTextBoxStyle(juce::Slider::TextBoxBelow, false, 54, 16);
     }
 
+    softSpeechButton_.onClick = [this] { applyProPreset(vc::softSpeechParams()); };
+    softSpeechButton_.setWantsKeyboardFocus(false);
     resetProButton_.onClick = [this] { resetProDefaults(); };
     resetProButton_.setWantsKeyboardFocus(false);
 
@@ -461,6 +454,7 @@ MainComponent::MainComponent() {
     listenButton_.setClickingTogglesState(true);
     listenButton_.setWantsKeyboardFocus(false);
     listenButton_.setToggleState(false, juce::dontSendNotification); // default: enhanced (not bypassed)
+    bypassMix_.reset(6); // 200 ms at the 30 Hz UI refresh rate
     listenButton_.onClick = [this] { updateListenButton(); };
     addAndMakeVisible(listenButton_);
     updateListenButton();
@@ -634,15 +628,9 @@ MainComponent::MainComponent() {
         syncEffectiveMusicMute();
     };
 
-    // Help: the "?" button mirrors the Help menu's "User Guide".
-    helpButton_.setWantsKeyboardFocus(false);
-    helpButton_.setTooltip("Open the user guide");
-    helpButton_.onClick = [this] { openHelp(); };
-    addAndMakeVisible(helpButton_);
-
     // Unified dark/green button look across the visible buttons.
-    for (auto* b : { &playButton_, &listenButton_, &exportButton_, &helpButton_,
-                     &resetProButton_, &musicSectionToggle_, &musicHideButton_,
+    for (auto* b : { &playButton_, &listenButton_, &exportButton_,
+                     &softSpeechButton_, &resetProButton_, &musicSectionToggle_, &musicHideButton_,
                      &musicMuteButton_, &duckOnOffButton_, &addMusicButton_, &removeMusicButton_ })
         b->setLookAndFeel(&buttonLnf_);
 
@@ -741,19 +729,49 @@ MainComponent::MainComponent() {
     addAndMakeVisible(projectsButton_);
 
     settingsButton_.setWantsKeyboardFocus(false);
-    settingsButton_.setTooltip("Open settings");
+    settingsButton_.setTooltip("Open Settings and Help");
     settingsButton_.onClick = [this] { openSettings(); };
     addAndMakeVisible(settingsButton_);
 
     // The bottom status line was redundant with the progress bar / busy state,
     // so statusLabel_ is no longer shown (setText calls below are harmless).
+    auto setupMeterKnob = [this, configureEncoder](juce::Slider& knob, const juce::String& name,
+                                                    const juce::String& tooltip, double midpoint) {
+        configureEncoder(knob);
+        knob.setName(name);
+        knob.setRange(0, midpoint * 2, 1);
+        knob.setValue(midpoint, juce::dontSendNotification);
+        knob.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+        knob.setTextValueSuffix("%");
+        knob.setPopupDisplayEnabled(true, true, this);
+        knob.setDoubleClickReturnValue(true, midpoint);
+        knob.setTooltip(tooltip);
+        knob.setWantsKeyboardFocus(false);
+        addAndMakeVisible(knob);
+    };
+    setupMeterKnob(meterEssSlider_, "De-ess amount", "Soften sharp sounds and sibilants", defaults.deEssAmount * 100);
+    setupMeterKnob(outputMatchSlider_, "Output matching",
+                   "0% keeps Intensity gain compensation. 100% matches the voice to -18 LUFS.",
+                   defaults.loudnessAmount * 100);
+    meterEssSlider_.onValueChange = [this] {
+        essAmountSlider_.setValue(meterEssSlider_.getValue(), juce::dontSendNotification);
+        applyParamsLive();
+    };
+    essAmountSlider_.onValueChange = [this] {
+        meterEssSlider_.setValue(essAmountSlider_.getValue(), juce::dontSendNotification);
+        applyParamsLive();
+    };
+    outputMatchSlider_.onValueChange = [this] { applyParamsLive(); };
     addAndMakeVisible(compMeter_);
+    deEssMeter_.setTooltip("Measured 2.5–10 kHz reduction. Gold shows the share removed at 2.5–6 kHz, "
+                           "orange at 6–10 kHz. Full scale is 18 dB.");
     addAndMakeVisible(deEssMeter_);
     addAndMakeVisible(limiterMeter_);
     addAndMakeVisible(vuMeter_);
 
-    progressBar_.setVisible(false);
-    addAndMakeVisible(progressBar_);
+    progressBar_.setPercentageDisplay(false);
+    progressBar_.setInterceptsMouseClicks(false, false);
+    addChildComponent(progressBar_);
 
     playButton_.setEnabled(false);
     listenButton_.setEnabled(false);
@@ -788,10 +806,7 @@ MainComponent::MainComponent() {
     deviceManager_.addChangeListener(this);
 
     startTimerHz(30);
-    const int initialHeight = musicSectionExpanded_ ? kExpandedWindowHeight
-        : (musicSectionMode_ == MusicSectionMode::AlwaysOff ? kVoiceOnlyWindowHeight
-                                                            : kCollapsedWindowHeight);
-    setSize(kDefaultWindowWidth, initialHeight);
+    setSize(kDefaultWindowWidth, preferredContentHeight());
     grabKeyboardFocus();
     juce::MessageManager::callAsync([safe = juce::Component::SafePointer<MainComponent>(this)] {
         if (safe != nullptr)
@@ -813,17 +828,17 @@ MainComponent::~MainComponent() {
     // destroyed below.
     settingsWindow_.reset();
 
-    for (auto* s : { &toneSlider_, &noiseReductionSlider_, &strengthSlider_,
+    for (auto* s : { &meterEssSlider_, &outputMatchSlider_, &toneSlider_, &noiseReductionSlider_, &strengthSlider_,
                      &fastThresholdSlider_, &fastRatioSlider_, &glueThresholdSlider_,
-                     &glueRatioSlider_, &targetPreChainSlider_, &deEssFreqSlider_,
+                     &glueRatioSlider_, &lowCutSlider_, &lowEqSlider_, &extraEssSlider_, &essAmountSlider_, &essReleaseSlider_, &targetPreChainSlider_, &deEssFreqSlider_,
                      &deEssThresholdSlider_, &deEssPresenceSlider_, &deEssRatioSlider_,
                      &deEssRangeSlider_, &musicStartSlider_, &musicMasterVolumeSlider_, &musicVolumeSlider_,
                      &musicFadeInSlider_, &musicFadeOutSlider_,
                      &duckLookAheadSlider_, &duckReductionSlider_, &duckFilterSlider_ })
         s->setLookAndFeel(nullptr);
 
-    for (auto* b : { &playButton_, &listenButton_, &exportButton_, &helpButton_,
-                     &resetProButton_, &musicSectionToggle_, &musicHideButton_,
+    for (auto* b : { &playButton_, &listenButton_, &exportButton_,
+                     &softSpeechButton_, &resetProButton_, &musicSectionToggle_, &musicHideButton_,
                      &musicMuteButton_, &duckOnOffButton_, &addMusicButton_, &removeMusicButton_ })
         b->setLookAndFeel(nullptr);
 
@@ -832,8 +847,6 @@ MainComponent::~MainComponent() {
     deviceManager_.removeAudioCallback(&sourcePlayer_);
     sourcePlayer_.setSource(nullptr);
     player_.clearSources();
-    if (spectrumWorker_.joinable())
-        spectrumWorker_.join();
     if (worker_.joinable())
         worker_.join();
     saveAutosaveSession();
@@ -844,12 +857,7 @@ double MainComponent::currentToneAmount() const {
 }
 
 double MainComponent::currentIntensity() const {
-    const double min = strengthSlider_.getMinimum();
-    const double max = strengthSlider_.getMaximum();
-    const double range = max - min;
-    if (range <= 0.0)
-        return 0.1;
-    return juce::jlimit(0.1, 1.0, 0.1 + 0.9 * (strengthSlider_.getValue() - min) / range);
+    return strengthSlider_.getValue() / 100.0;
 }
 
 void MainComponent::UtilityIconButton::paintButton(juce::Graphics& g, bool highlighted, bool down) {
@@ -915,8 +923,15 @@ vc::ChainParams MainComponent::buildParams() const {
     auto p = vc::fixedVoiceCleanupParams();
     p.tone = vc::Tone::Natural;
     p.toneAmount = currentToneAmount();
+    p.tonePitchHz = engine_.tonePitchHz();
     p.noiseReductionAmount = vc::noiseReductionControlToBlend(noiseReductionSlider_.getValue() / 100.0);
 
+    p.highpassHz = lowCutSlider_.getValue();
+    p.lowCutScale = lowEqSlider_.getValue() / 100.0;
+    p.loudnessAmount = outputMatchSlider_.getValue() / 100.0;
+    p.deEssAmount = essAmountSlider_.getValue() / 100.0;
+    p.deEssReleaseMs = essReleaseSlider_.getValue();
+    p.extraDeEssDb = extraEssSlider_.getValue();
     p.fastCompThresholdDb = fastThresholdSlider_.getValue();
     p.fastCompRatio = fastRatioSlider_.getValue();
     p.glueCompThresholdDb = glueThresholdSlider_.getValue();
@@ -930,11 +945,13 @@ vc::ChainParams MainComponent::buildParams() const {
 
     const double intensity = currentIntensity();
     vc::applyIntensity(p, intensity);
+    p.intensityMakeupDb = intensityCompensation().makeupDb;
     p.inputCalibrationGainDb = vc::computeCalibrationGainDb(engine_.inputLufs(), p);
 
     p.autoEqEnabled = true;
     if (engine_.hasAudio())
-        p.autoEqBands = engine_.autoEqBands(p.baseAutoEqStrength);
+        p.autoEqBands = engine_.autoEqBands();
+    vc::scaleLowEqCuts(p);
 
     return p;
 }
@@ -1180,14 +1197,23 @@ void MainComponent::updateMusicTimeline() {
         engine_.hasAudio() && !engine_.processedVoiceWaveformPeaks().empty()
             ? &engine_.processedVoiceWaveformPeaks()
             : nullptr,
-        engine_.waveformDisplayGain());
+        engine_.waveformDisplayGain(), engine_.voiceWaveformRms());
     musicTimeline_.setVoiceNoiseReduction(
         static_cast<float>(vc::noiseReductionControlToBlend(noiseReductionSlider_.getValue() / 100.0)));
     musicTimeline_.setClips(&engine_.musicClips(), musicClipBox_.getSelectedId() - 1);
 }
 
 void MainComponent::resetProDefaults() {
-    const auto p = vc::fixedVoiceCleanupParams();
+    applyProPreset(vc::fixedVoiceCleanupParams());
+}
+
+void MainComponent::applyProPreset(const vc::ChainParams& p) {
+    lowCutSlider_.setValue(p.highpassHz, juce::dontSendNotification);
+    lowEqSlider_.setValue(p.lowCutScale * 100, juce::dontSendNotification);
+    essAmountSlider_.setValue(p.deEssAmount * 100, juce::dontSendNotification);
+    meterEssSlider_.setValue(essAmountSlider_.getValue(), juce::dontSendNotification);
+    essReleaseSlider_.setValue(p.deEssReleaseMs, juce::dontSendNotification);
+    extraEssSlider_.setValue(p.extraDeEssDb, juce::dontSendNotification);
     fastThresholdSlider_.setValue(p.fastCompThresholdDb, juce::dontSendNotification);
     fastRatioSlider_.setValue(p.fastCompRatio, juce::dontSendNotification);
     glueThresholdSlider_.setValue(p.glueCompThresholdDb, juce::dontSendNotification);
@@ -1213,35 +1239,30 @@ void MainComponent::parentHierarchyChanged() {
     });
 }
 
+int MainComponent::preferredContentHeight() const {
+    if (musicSectionExpanded_)
+        return kExpandedWindowHeight;
+    return musicSectionMode_ == MusicSectionMode::AlwaysOff ? kVoiceOnlyWindowHeight
+                                                            : kCollapsedWindowHeight;
+}
+
 void MainComponent::applyWindowConstraints() {
     auto* window = findParentComponentOfClass<juce::ResizableWindow>();
     if (window == nullptr)
         return;
-    auto* constrainer = window->getConstrainer();
-    if (constrainer == nullptr)
-        return;
 
-    // The main window has a fixed content height that depends on the
-    // background-music section's state (audio + pro controls live in the separate
-    // settings window).
-    int contentHeight = kCollapsedWindowHeight;
-    if (musicSectionExpanded_)
-        contentHeight = kExpandedWindowHeight;
-    else if (musicSectionMode_ == MusicSectionMode::AlwaysOff)
-        contentHeight = kVoiceOnlyWindowHeight; // no disclosure bar either
-    else
-        contentHeight = kCollapsedWindowHeight;
+    // JUCE constrains the outer frame, while the component layout uses the
+    // client area. The native title bar is outside the JUCE window bounds.
+    juce::BorderSize<int> frame;
+    if (auto* peer = window->getPeer())
+        if (const auto border = peer->getFrameSizeIfPresent())
+            frame = *border;
 
-    // Translate content size into window size (native title bar adds chrome).
-    const int chromeH = window->getHeight() - getHeight();
-    const int chromeW = window->getWidth() - getWidth();
-    const int winH = contentHeight + chromeH;
-    const int minWinW = kMinWindowWidth + chromeW;
-
-    // Equal min/max height => the user cannot drag the height; width stays free
-    // down to the floor.
-    constrainer->setSizeLimits(minWinW, winH, 4096, winH);
-    window->setSize(window->getWidth(), winH);
+    const auto contentBorder = window->getContentComponentBorder();
+    const int extraWidth = contentBorder.getLeftAndRight() + frame.getLeftAndRight();
+    const int height = preferredContentHeight() + contentBorder.getTopAndBottom()
+                       + frame.getTopAndBottom();
+    window->setResizeLimits(kMinWindowWidth + extraWidth, height, 4096 + extraWidth, height);
 }
 
 juce::String MainComponent::buildProjectInfoText() const {
@@ -1288,12 +1309,24 @@ juce::String MainComponent::buildProjectInfoText() const {
     lines.add("");
 
     lines.add("PROCESSING DECISIONS");
-    lines.add("  Volume boost (calibration): " + fmtDb(p.inputCalibrationGainDb));
+    lines.add("  Input calibration: " + fmtDb(p.inputCalibrationGainDb));
     lines.add("  Intensity: " + juce::String(juce::roundToInt(currentIntensity() * 100.0)) + " %");
     lines.add("  Noise reduction: "
               + juce::String(juce::roundToInt(noiseReductionSlider_.getValue())) + " %");
     lines.add("  High-pass (rumble): " + juce::String(static_cast<int>(p.highpassHz)) + " Hz");
-    lines.add("  Target loudness: " + juce::String(p.targetLufs, 1) + " LUFS");
+    lines.add("  De-esser threshold before drive: " + fmtDb(p.deEssThresholdDb));
+    lines.add("  Dynamics detector drive: " + fmtDb(p.intensityDriveDb));
+    const double ref = intensityCompensation().referenceLufs;
+    const double previewGain = vc::LoudnessNormalizer::gainFor(ref, p.targetLufs,
+        p.loudnessAmount, p.inputCalibrationGainDb, p.intensityMakeupDb);
+    lines.add("  Intensity makeup before output matching: " + fmtDb(p.intensityMakeupDb));
+    lines.add("  Output matching: " + juce::String(juce::roundToInt(p.loudnessAmount * 100)) + " %");
+    lines.add("  Preview loudness gain (estimated): " + fmtDb(previewGain));
+    lines.add("  Voice target before limiting: " + juce::String(p.targetLufs, 1) + " LUFS");
+    lines.add("  Voice limiter ceiling: " + juce::String(p.limiterCeilingDb, 1) + " dBFS");
+    lines.add("  Export measures the processed voice before applying loudness gain.");
+    if (!engine_.musicClips().empty())
+        lines.add("  Music is added after the voice limiter.");
 
     const double tone = currentToneAmount();
     juce::String toneDesc = tone > 0.05 ? "crisp" : (tone < -0.05 ? "warm" : "natural");
@@ -1330,7 +1363,7 @@ void MainComponent::openSettings() {
     auto content = std::make_unique<SettingsComponent>();
     content->setProjectInfo(buildProjectInfoText());
     {
-        juce::String version = "0.1.0";
+        juce::String version = JUCE_APPLICATION_VERSION_STRING;
         if (auto* app = juce::JUCEApplication::getInstance())
             version = app->getApplicationVersion();
         content->setAboutInfo(version);
@@ -1338,9 +1371,11 @@ void MainComponent::openSettings() {
     content->setGeneralControls(musicSectionModeLabel_, musicSectionModeBox_, muteMusicWhenHiddenButton_,
                                 followSystemButton_, outputDeviceLabel_, outputDeviceBox_);
     content->setProControls({
-        { "LEVEL",
-          { { &targetPreChainLabel_, &targetPreChainSlider_ } },
-          1 },
+        { "LEVEL & LOW END",
+          { { &targetPreChainLabel_, &targetPreChainSlider_ },
+            { &lowCutLabel_, &lowCutSlider_ },
+            { &lowEqLabel_, &lowEqSlider_ } },
+          3 },
         { "COMPRESSORS",
           { { &fastThresholdLabel_, &fastThresholdSlider_ },
             { &fastRatioLabel_, &fastRatioSlider_ },
@@ -1352,9 +1387,12 @@ void MainComponent::openSettings() {
             { &deEssThresholdLabel_, &deEssThresholdSlider_ },
             { &deEssPresenceLabel_, &deEssPresenceSlider_ },
             { &deEssRatioLabel_, &deEssRatioSlider_ },
-            { &deEssRangeLabel_, &deEssRangeSlider_ } },
-          5 },
-    }, resetProButton_);
+            { &deEssRangeLabel_, &deEssRangeSlider_ },
+            { &extraEssLabel_, &extraEssSlider_ },
+            { &essAmountLabel_, &essAmountSlider_ },
+            { &essReleaseLabel_, &essReleaseSlider_ } },
+          4 },
+    }, resetProButton_, softSpeechButton_);
 
     auto window = std::make_unique<SettingsDialogWindow>("Settings", juce::Colour(0xff2b2f36));
     window->onClose = [this] { closeSettings(); };
@@ -1423,7 +1461,7 @@ void MainComponent::menuItemSelected(int menuItemID, int) {
             openHelp();
             break;
         case keyboardShortcutsMenuId:
-            showKeyboardShortcuts();
+            openHelp(true);
             break;
         case aboutMenuId:
             showAbout();
@@ -1446,6 +1484,12 @@ juce::var MainComponent::makeProjectState() const {
     addNumber(*controls, "tone", toneSlider_.getValue());
     addNumber(*controls, "noiseReduction", noiseReductionSlider_.getValue());
     addNumber(*controls, "intensity", strengthSlider_.getValue());
+    addNumber(*controls, "lowCutHz", lowCutSlider_.getValue());
+    addNumber(*controls, "lowEqCuts", lowEqSlider_.getValue());
+    addNumber(*controls, "outputMatch", outputMatchSlider_.getValue());
+    addNumber(*controls, "deEssAmount", essAmountSlider_.getValue());
+    addNumber(*controls, "deEssReleaseMs", essReleaseSlider_.getValue());
+    addNumber(*controls, "extraEss", extraEssSlider_.getValue());
     addNumber(*controls, "fastThreshold", fastThresholdSlider_.getValue());
     addNumber(*controls, "fastRatio", fastRatioSlider_.getValue());
     addNumber(*controls, "glueThreshold", glueThresholdSlider_.getValue());
@@ -1508,7 +1552,7 @@ bool MainComponent::applyProjectState(const juce::var& state, bool fromAutosave)
     musicClipBox_.clear(juce::dontSendNotification);
     applyMusicSectionMode(); // re-expanded later if the project has clips (Foldable)
     spectrumView_.setSpectrum({});
-    spectrumView_.setProcessedSpectrum({});
+    musicTimeline_.setIntensityPreview({});
     updateMusicTimeline();
     playButton_.setEnabled(false);
     listenButton_.setEnabled(false);
@@ -1521,6 +1565,17 @@ bool MainComponent::applyProjectState(const juce::var& state, bool fromAutosave)
     setSliderIfPresent(strengthSlider_, controls, "intensity");
     strengthSlider_.setValue(juce::jmax(strengthSlider_.getMinimum(), strengthSlider_.getValue()),
                              juce::dontSendNotification);
+    // Projects saved before the soft speech controls used fixed values.
+    lowCutSlider_.setValue(85, juce::dontSendNotification);
+    lowEqSlider_.setValue(100, juce::dontSendNotification);
+    essAmountSlider_.setValue(numberProperty(controls, "deEssAmount", 100), juce::dontSendNotification);
+    meterEssSlider_.setValue(essAmountSlider_.getValue(), juce::dontSendNotification);
+    outputMatchSlider_.setValue(numberProperty(controls, "outputMatch", vc::fixedVoiceCleanupParams().loudnessAmount * 100), juce::dontSendNotification);
+    essReleaseSlider_.setValue(numberProperty(controls, "deEssReleaseMs", 60), juce::dontSendNotification);
+    extraEssSlider_.setValue(0, juce::dontSendNotification);
+    setSliderIfPresent(lowCutSlider_, controls, "lowCutHz");
+    setSliderIfPresent(lowEqSlider_, controls, "lowEqCuts");
+    setSliderIfPresent(extraEssSlider_, controls, "extraEss");
     setSliderIfPresent(fastThresholdSlider_, controls, "fastThreshold");
     setSliderIfPresent(fastRatioSlider_, controls, "fastRatio");
     setSliderIfPresent(glueThresholdSlider_, controls, "glueThreshold");
@@ -1691,18 +1746,17 @@ void MainComponent::clearProject() {
     currentProjectFile_ = juce::File();
     projectDirty_ = false;
     autosaveCountdown_ = 0;
-    intensityMinLoudnessRef_ = 0.0;
-    intensityMaxLoudnessRef_ = 0.0;
     spectrumView_.setSpectrum({});
-    spectrumView_.setProcessedSpectrum({});
+    musicTimeline_.setIntensityPreview({});
     musicUndoStack_.clear();
     musicClipBox_.clear(juce::dontSendNotification);
     applyMusicSectionMode();
     updateMusicTimeline();
     resetProDefaults();
+    outputMatchSlider_.setValue(vc::fixedVoiceCleanupParams().loudnessAmount * 100, juce::dontSendNotification);
     toneSlider_.setValue(0.0, juce::dontSendNotification);
-    noiseReductionSlider_.setValue(75.0, juce::dontSendNotification);
-    strengthSlider_.setValue(10.0, juce::dontSendNotification);
+    noiseReductionSlider_.setValue(vc::kCalibrationNoiseReduction * 100.0, juce::dontSendNotification);
+    strengthSlider_.setValue(vc::kMinimumIntensity * 100.0, juce::dontSendNotification);
     playButton_.setEnabled(false);
     listenButton_.setEnabled(false);
     exportButton_.setEnabled(false);
@@ -1879,14 +1933,6 @@ void MainComponent::restoreAutosaveSession() {
     applyProjectState(parsed, true);
 }
 
-void MainComponent::updateEqView() {
-    const auto p = buildParams();
-    if (engine_.hasAudio())
-        spectrumView_.setSpectrum(engine_.previewSpectrum(p.noiseReductionAmount));
-    spectrumView_.setEq(vc::fullEqBands(p), p.highpassHz, engine_.sampleRate());
-    spectrumView_.setDeEsserCrossover(p.deEssEnabled ? p.deEssFreqHz : 0.0);
-}
-
 void MainComponent::changeListenerCallback(juce::ChangeBroadcaster*) {
     if (updatingDevice_)
         return;
@@ -2008,31 +2054,24 @@ void MainComponent::updateMusicSpectrum() {
     duckView_.setMusicSpectrum(musicResult_);
 }
 
+vc::IntensityCompensation MainComponent::intensityCompensation() const {
+    return vc::intensityCompensation(currentIntensity(), engine_.intensityMinLoudnessRef(),
+                                     engine_.intensityMaxLoudnessRef());
+}
+
 void MainComponent::applyParamsLive() {
     if (!engine_.hasAudio()) return;
     const auto params = buildParams();
-    const double intensity = currentIntensity();
-    double loudnessRef = intensityMinLoudnessRef_
-        + (intensityMaxLoudnessRef_ - intensityMinLoudnessRef_) * intensity;
-    if (!std::isfinite(loudnessRef))
-        loudnessRef = intensityMaxLoudnessRef_;
-    if (std::isfinite(loudnessRef))
-        player_.setInputLoudness(loudnessRef);
+    player_.setInputLoudness(intensityCompensation().referenceLufs);
     player_.setNoiseReductionAmount(params.noiseReductionAmount);
     player_.setParams(params);             // instant: sound changes now
     musicTimeline_.setVoiceNoiseReduction(static_cast<float>(params.noiseReductionAmount));
-    updateEqView();
+    vc::IntensityPreview preview;
+    engine_.updateIntensityPreview(preview, params, currentIntensity());
+    spectrumView_.setSpectrum(engine_.previewSpectrum(params.noiseReductionAmount), preview.delta);
+    spectrumView_.setEq(vc::fullEqBands(params), params.highpassHz, engine_.sampleRate());
+    musicTimeline_.setIntensityPreview(std::move(preview));
     markProjectDirty();
-}
-
-void MainComponent::requestProcessedSpectrumUpdate() {
-    if (!engine_.hasAudio())
-        return;
-    spectrumView_.invalidateProcessedSpectrumPreview();
-    processedSpectrumRequest_.fetch_add(1, std::memory_order_relaxed);
-}
-
-void MainComponent::startProcessedSpectrumUpdateIfNeeded() {
 }
 
 void MainComponent::runOnWorker(const juce::String& busyMsg,
@@ -2115,20 +2154,15 @@ void MainComponent::restorePendingMusicClipsAfterVoiceLoad(const juce::File& voi
 }
 
 void MainComponent::loadFile(const juce::File& file) {
+    if (busy_.load()) return;
     player_.stop();
-    if (spectrumWorker_.joinable())
-        spectrumWorker_.join();
-    spectrumWorkerRunning_.store(false, std::memory_order_relaxed);
-    processedSpectrumRequest_.store(0, std::memory_order_relaxed);
-    processedSpectrumRendered_.store(0, std::memory_order_relaxed);
-    spectrumView_.setProcessedSpectrum({});
     engine_.setMusicClips({});
     player_.setMusicClips({});
     musicUndoStack_.clear();
     musicClipBox_.clear(juce::dontSendNotification);
     updateMusicTimeline();
     analyzingMedia_ = true;
-    dropArea_.setStatus("Analysing voice and cleaning noise");
+    loadProgress_.value = LoadProgress::decoding;
     const auto params = buildParams();
     engine_.setProjectAnalysisCache(pendingProjectAnalysisCache_);
     pendingProjectAnalysisCache_ = juce::var();
@@ -2137,7 +2171,7 @@ void MainComponent::loadFile(const juce::File& file) {
         "Loading + analysing audio...",
         [this, file, params]() -> juce::String {
             juce::String err;
-            if (!engine_.loadMedia(file, err))
+            if (!engine_.loadMedia(file, err, loadProgress_))
                 return err.isEmpty() ? "could not read audio from file" : err;
 
             auto makeMeasuredParams = [&](double intensity) {
@@ -2145,24 +2179,28 @@ void MainComponent::loadFile(const juce::File& file) {
                 vc::applyIntensity(measuredParams, intensity);
                 measuredParams.inputCalibrationGainDb =
                     vc::computeCalibrationGainDb(engine_.inputLufs(), measuredParams);
-                measuredParams.autoEqBands = engine_.autoEqBands(measuredParams.baseAutoEqStrength);
+                measuredParams.tonePitchHz = engine_.tonePitchHz();
+                measuredParams.autoEqBands = engine_.autoEqBands();
+                vc::scaleLowEqCuts(measuredParams);
                 return measuredParams;
             };
 
             // The intensity loudness references mean two full offline chain
             // renders of the whole file. Reuse the cached values when the
             // analysis cache supplied them; only measure on a cache miss.
-            if (engine_.hasIntensityLoudnessRefs()) {
-                intensityMinLoudnessRef_ = engine_.intensityMinLoudnessRef();
-                intensityMaxLoudnessRef_ = engine_.intensityMaxLoudnessRef();
-            } else {
-                intensityMinLoudnessRef_ = engine_.measureChainLoudness(makeMeasuredParams(0.0));
-                intensityMaxLoudnessRef_ = engine_.measureChainLoudness(makeMeasuredParams(1.0));
-                engine_.setIntensityLoudnessRefs(intensityMinLoudnessRef_, intensityMaxLoudnessRef_);
+            if (!engine_.hasIntensityLoudnessRefs()) {
+                vc::IntensityProfile low, high;
+                loadProgress_.value = LoadProgress::calibrating;
+                const auto minRef = engine_.measureChainLoudness(makeMeasuredParams(vc::kMinimumIntensity), low);
+                loadProgress_.value = LoadProgress::secondPass;
+                const auto maxRef = engine_.measureChainLoudness(makeMeasuredParams(1.0), high);
+                engine_.setIntensityLoudnessRefs(minRef, maxRef, std::move(low), std::move(high));
             }
+            loadProgress_.value = LoadProgress::ready;
             return {};
         },
         [this, file]() {
+            spectrumView_.setOriginalSpectrum(engine_.drySpectrum());
             player_.setDrySource(&engine_.beforeBuffer(), engine_.sampleRate());
             // Whole file is denoised at load; wire the complete buffer (or nullptr
             // if the model was unavailable, in which case playback stays dry).
@@ -2180,9 +2218,6 @@ void MainComponent::loadFile(const juce::File& file) {
             refreshMusicClipList();
             exportButton_.setButtonText("Export");
             dropArea_.setStatus(file.getFileName());
-            spectrumView_.setSpectrum(engine_.spectrum());
-            updateEqView();
-            requestProcessedSpectrumUpdate();
 
             const double target = buildParams().targetLufs;
             analyzingMedia_ = false;
@@ -2262,7 +2297,7 @@ void MainComponent::doExport() {
     if (!engine_.hasAudio()) return;
 
     auto* content = new ExportComponent(engine_.sourceFile(), engine_.sourceHasVideo());
-    content->onExport = [this](juce::File out, bool muxVideo) { performExport(out, muxVideo); };
+    content->onExport = [this](juce::File out, bool muxVideo, bool h264) { performExport(out, muxVideo, h264); };
 
     juce::DialogWindow::LaunchOptions options;
     options.content.setOwned(content);
@@ -2275,15 +2310,27 @@ void MainComponent::doExport() {
     options.launchAsync();
 }
 
-void MainComponent::performExport(juce::File out, bool muxVideo) {
+void MainComponent::performExport(juce::File out, bool muxVideo, bool h264, bool replace) {
     if (out == juce::File()) return;
+    if (out.exists() && !replace) {
+        auto safe = juce::Component::SafePointer<MainComponent>(this);
+        juce::AlertWindow::showAsync(
+            juce::MessageBoxOptions().withIconType(juce::MessageBoxIconType::WarningIcon)
+                .withTitle("Replace existing file?")
+                .withMessage(out.getFullPathName() + " already exists.")
+                .withButton("Replace").withButton("Cancel"),
+            [safe, out, muxVideo, h264](int result) {
+                if (safe && result == 1) safe->performExport(out, muxVideo, h264, true);
+            });
+        return;
+    }
 
     const auto params = buildParams();
     runOnWorker(
         "Exporting (exact offline render)...",
-        [this, out, params, muxVideo]() -> juce::String {
+        [this, out, params, muxVideo, h264, replace]() -> juce::String {
             juce::String err;
-            if (!engine_.exportTo(out, params, muxVideo, err))
+            if (!engine_.exportTo(out, params, muxVideo, h264, replace, err))
                 return err.isEmpty() ? "export failed" : err;
             return {};
         },
@@ -2301,6 +2348,10 @@ void MainComponent::togglePlay() {
 }
 
 bool MainComponent::keyPressed(const juce::KeyPress& key) {
+    if (key == juce::KeyPress::F1Key) {
+        openHelp();
+        return true;
+    }
     const auto mods = key.getModifiers();
     if ((mods.isCtrlDown() || mods.isCommandDown())
         && (key.getKeyCode() == 'z' || key.getKeyCode() == 'Z')) {
@@ -2322,6 +2373,12 @@ bool MainComponent::keyPressed(const juce::KeyPress& key) {
         }
     }
 
+    if (key == juce::KeyPress(juce::KeyPress::spaceKey, juce::ModifierKeys::shiftModifier, 0)
+        && playButton_.isEnabled()) {
+        player_.start(PreviewPlayer::StartFrom::LastStart);
+        playButton_.setButtonText("Stop");
+        return true;
+    }
     if (key == juce::KeyPress::spaceKey && playButton_.isEnabled()) {
         togglePlay();
         return true;
@@ -2331,6 +2388,7 @@ bool MainComponent::keyPressed(const juce::KeyPress& key) {
 
 void MainComponent::updateListenButton() {
     const bool bypass = listenButton_.getToggleState();
+    bypassMix_.setTargetValue(bypass ? 1.0f : 0.0f);
     player_.setShowAfter(!bypass); // bypass -> hear the original, unprocessed voice
     listenButton_.setButtonText("Bypass");
     // Active bypass glows a muted, faded red (echoing the timeline's washed-out clips);
@@ -2347,6 +2405,8 @@ void MainComponent::updateListenButton() {
                              static_cast<juce::Component*>(&deEssMeter_),
                              static_cast<juce::Component*>(&limiterMeter_),
                              static_cast<juce::Component*>(&vuMeter_),
+                             static_cast<juce::Component*>(&meterEssSlider_),
+                             static_cast<juce::Component*>(&outputMatchSlider_),
                              static_cast<juce::Component*>(&toneCaption_),
                              static_cast<juce::Component*>(&toneSlider_),
                              static_cast<juce::Component*>(&toneValueLabel_),
@@ -2423,95 +2483,15 @@ void MainComponent::setMusicSectionMode(MusicSectionMode mode) {
     applyMusicSectionMode();
 }
 
-void MainComponent::openHelp() {
-    if (helpWindow_ != nullptr) {
-        helpWindow_->toFront(true);
-        return;
-    }
-
-    auto body = std::make_unique<juce::TextEditor>();
-    body->setMultiLine(true);
-    body->setReadOnly(true);
-    body->setCaretVisible(false);
-    body->setScrollbarsShown(true);
-    body->setPopupMenuEnabled(false);
-    body->setFont(juce::Font(juce::FontOptions(14.0f)));
-    body->setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff14161b));
-    body->setColour(juce::TextEditor::outlineColourId, juce::Colours::transparentBlack);
-    body->setColour(juce::TextEditor::focusedOutlineColourId, juce::Colours::transparentBlack);
-    body->setColour(juce::TextEditor::textColourId, juce::Colours::white.withAlpha(0.88f));
-    body->setText(juce::String::fromUTF8(
-        "Voice Control - User Guide\n"
-        "================================\n\n"
-        "1. Load a voice recording\n"
-        "   Drag an audio or video file onto the Voice lane (or click it to "
-        "browse). Voice Control analyses the file, then plays it back cleaned up "
-        "in real time.\n\n"
-        "2. Shape the voice\n"
-        "   - Strength: how hard the cleanup chain works overall.\n"
-        "   - Tone: darker to brighter tonal balance.\n"
-        "   - Noise reduction: how much background noise is removed.\n"
-        "   Press Play (or the spacebar) to audition. Use Bypass to compare with "
-        "the untouched original. The meters show compression, de-essing, limiting "
-        "and output level.\n\n"
-        "3. Add background music (optional)\n"
-        "   Click Add background music to reveal the music lane and its "
-        "controls, then drop a music file onto the Background lane. Drag clips to "
-        "move them, drag the edges to trim, and drag the top corners to set "
-        "fades.\n"
-        "   - Volume / Clip volume: overall and per-clip levels.\n"
-        "   - Mute: silence the music to check the voice alone.\n"
-        "   - Auto volume: automatically dips the music under the voice. "
-        "Tune look-ahead, reduction and mid-focus.\n"
-        "   Use Hide to fold the section away again. In Settings > General you "
-        "can make the section always shown, always hidden, or foldable.\n\n"
-        "4. Export\n"
-        "   Click Export to render the result. If the source was a video, the "
-        "cleaned audio is muxed back into it.\n\n"
-        "5. Projects\n"
-        "   Work is autosaved. Use File > Projects to manage saved sessions; "
-        "File > Save Project to store the current one.\n\n"
-        "Keyboard shortcuts\n"
-        "   Space - Play / pause\n"
-        "   Cmd/Ctrl+N - New project\n"
-        "   Cmd/Ctrl+O - Open projects\n"
-        "   Cmd/Ctrl+S - Save project\n"),
-        juce::dontSendNotification);
-
-    auto content = std::make_unique<HelpContent>();
-    content->setBody(std::move(body));
-    content->setSize(560, 480);
-
-    auto window = std::make_unique<SettingsDialogWindow>("User Guide", juce::Colour(0xff2b2f36));
-    window->onClose = [this] { closeHelp(); };
-    window->setUsingNativeTitleBar(true);
-    window->setContentOwned(content.release(), true);
-    window->centreAroundComponent(this, 560, 480);
-    window->setResizable(true, false);
-    window->setVisible(true);
-    helpWindow_.reset(window.release());
-}
-
-void MainComponent::closeHelp() {
-    juce::MessageManager::callAsync([safe = juce::Component::SafePointer<MainComponent>(this)] {
-        if (safe != nullptr)
-            safe->helpWindow_.reset();
-    });
-}
-
-void MainComponent::showKeyboardShortcuts() {
-    juce::AlertWindow::showMessageBoxAsync(
-        juce::AlertWindow::InfoIcon,
-        "Keyboard Shortcuts",
-        "Space\t\tPlay / pause\n"
-        "Cmd/Ctrl+N\tNew project\n"
-        "Cmd/Ctrl+O\tOpen projects\n"
-        "Cmd/Ctrl+S\tSave project",
-        "OK", this);
+void MainComponent::openHelp(bool shortcuts) {
+    openSettings();
+    if (settingsWindow_ != nullptr)
+        if (auto* content = dynamic_cast<SettingsComponent*>(settingsWindow_->getContentComponent()))
+            content->showHelp(shortcuts);
 }
 
 void MainComponent::showAbout() {
-    juce::String version = "0.1.0";
+    juce::String version = JUCE_APPLICATION_VERSION_STRING;
     if (auto* app = juce::JUCEApplication::getInstance())
         version = app->getApplicationVersion();
     juce::AlertWindow::showMessageBoxAsync(
@@ -2612,6 +2592,8 @@ void MainComponent::setUiBusy(bool busy, const juce::String& message) {
     toneSlider_.setEnabled(!busy);
     noiseReductionSlider_.setEnabled(!busy && haveAudio);
     strengthSlider_.setEnabled(!busy);
+    meterEssSlider_.setEnabled(!busy);
+    outputMatchSlider_.setEnabled(!busy);
     playButton_.setEnabled(!busy && haveAudio);
     listenButton_.setEnabled(!busy && haveAudio);
     addMusicButton_.setEnabled(!busy);
@@ -2622,6 +2604,10 @@ void MainComponent::setUiBusy(bool busy, const juce::String& message) {
 }
 
 void MainComponent::timerCallback() {
+    if (analyzingMedia_) {
+        dropArea_.setLoadProgress(loadProgress_.value.load());
+        return;
+    }
     const bool playing = player_.isPlaying();
     const bool processingAudible = playing && !listenButton_.getToggleState();
     noiseNetPanel_.setPlaybackActive(processingAudible);
@@ -2635,12 +2621,10 @@ void MainComponent::timerCallback() {
     // Meters reflect the live chain while playing; ease back to 0 when stopped.
     compMeter_.setReductions(processingAudible ? player_.glueCompReductionDb() : 0.0f,
                              processingAudible ? player_.fastCompReductionDb() : 0.0f);
-    deEssMeter_.setReduction(processingAudible ? player_.deEssReductionDb() : 0.0f);
+    const auto reading = player_.readSibilance(processingAudible);
+    deEssMeter_.setSibilance(reading);
+    spectrumView_.setSibilance(reading);
     limiterMeter_.setReduction(processingAudible ? player_.limiterReductionDb() : 0.0f);
-    spectrumView_.setLimiterReductionDb(processingAudible ? player_.limiterReductionDb() : 0.0f);
-    spectrumView_.setDeEssReductionDb(processingAudible ? player_.deEssReductionDb() : 0.0f);
-    spectrumView_.setCompReductionDb(processingAudible ? player_.glueCompReductionDb() : 0.0f,
-                                     processingAudible ? player_.fastCompReductionDb() : 0.0f);
     vuMeter_.setLevels(processingAudible ? player_.rmsLevelDb() : -60.0f,
                        processingAudible ? player_.peakLevelDb() : -60.0f);
 
@@ -2670,14 +2654,18 @@ void MainComponent::timerCallback() {
     if (engine_.processMusicWaveformChunks(256))
         updateMusicTimeline();
 
-    spectrumView_.tickAnimation();
     musicTimeline_.tickAnimation();
-    startProcessedSpectrumUpdateIfNeeded();
+    if (bypassMix_.isSmoothing()) {
+        const float mix = bypassMix_.getNextValue();
+        musicTimeline_.setBypassMix(mix);
+        spectrumView_.setBypassMix(mix);
+    }
 
     const double playheadSeconds = engine_.sampleRate() > 0.0
         ? player_.getPositionNormalised()
             * static_cast<double>(engine_.beforeBuffer().getNumSamples()) / engine_.sampleRate()
         : 0.0;
+    spectrumView_.setElapsedSeconds(static_cast<int>(playheadSeconds));
     musicTimeline_.setPlayheadSeconds(playheadSeconds);
 
     if (autosaveCountdown_ > 0 && --autosaveCountdown_ == 0)
@@ -2697,7 +2685,7 @@ void MainComponent::paint(juce::Graphics& g) {
 }
 
 void MainComponent::resized() {
-    auto r = getLocalBounds().reduced(16);
+    auto r = getLocalBounds().reduced(kOuterMargin);
 
     // Live meters in a framed 2×2 grid.
     auto metersBlock = r.removeFromTop(kMetersSectionHeight);
@@ -2710,12 +2698,14 @@ void MainComponent::resized() {
     auto row1 = metersInner.removeFromTop(kMeterRowHeight);
     compMeter_.setBounds(row1.removeFromLeft(meterHalfW));
     row1.removeFromLeft(kMeterColGap);
+    meterEssSlider_.setBounds(row1.removeFromRight(32).translated(-3, 0));
     deEssMeter_.setBounds(row1);
 
     metersInner.removeFromTop(kMeterRowGap);
     auto row2 = metersInner.removeFromTop(kMeterRowHeight);
     limiterMeter_.setBounds(row2.removeFromLeft(meterHalfW));
     row2.removeFromLeft(kMeterColGap);
+    outputMatchSlider_.setBounds(row2.removeFromRight(32).translated(-3, 0));
     vuMeter_.setBounds(row2);
 
     r.removeFromTop(kMetersBottomGap);
@@ -2724,14 +2714,6 @@ void MainComponent::resized() {
                            int labelHeight = 20) {
         label.setBounds(area.removeFromTop(labelHeight));
         slider.setBounds(area);
-    };
-
-    // Bottom row: a small "?" help button pinned right, progress bar filling the
-    // rest. Used by every exit path below.
-    auto layoutBottomRow = [this](juce::Rectangle<int> row) {
-        helpButton_.setBounds(row.removeFromRight(22));
-        row.removeFromRight(6);
-        progressBar_.setBounds(row);
     };
 
     auto encoderRow = r.removeFromTop(kMainControlsHeight);
@@ -2766,6 +2748,7 @@ void MainComponent::resized() {
     auto utilityRow = exportControls.removeFromBottom(36);
     exportControls.removeFromBottom(8);
     exportButton_.setBounds(exportControls);
+    progressBar_.setBounds(exportControls.reduced(8).removeFromBottom(8));
     utilityRow.removeFromLeft(1);
     utilityRow.removeFromRight(1);
     const int utilityGap = 6;
@@ -2827,13 +2810,19 @@ void MainComponent::resized() {
     r.removeFromTop(8);
 
     const int timelineHeight = musicSectionExpanded_ ? kTimelineHeight : kVoiceLaneHeight;
-    const int visualBlockHeight = kVisualPanelPadding * 2 + kSpectrumHeight + kWaveformSectionGap + timelineHeight;
+    const bool showMusicToggle = !musicSectionExpanded_ && musicSectionMode_ == MusicSectionMode::Foldable;
+    const int visualBlockHeight = kVisualPanelPadding * 2 + kSpectrumHeight + kWaveformSectionGap
+                                + timelineHeight + (showMusicToggle ? kWaveformSectionGap + kMusicToggleBarHeight : 0);
     auto visualBlock = r.removeFromTop(visualBlockHeight);
     visualMonitorPanel_.setBounds(visualBlock);
     auto visualInner = visualBlock.reduced(kVisualPanelPadding);
     spectrumView_.setBounds(visualInner.removeFromTop(kSpectrumHeight));
     visualInner.removeFromTop(kWaveformSectionGap);
-    auto timelineBounds = visualInner;
+    auto timelineBounds = visualInner.removeFromTop(timelineHeight);
+    if (showMusicToggle) {
+        visualInner.removeFromTop(kWaveformSectionGap);
+        musicSectionToggle_.setBounds(visualInner);
+    }
     musicTimeline_.setBounds(timelineBounds);
     // The voice drop field covers only the voice lane (top), leaving the music
     // lane below clickable so its own "+" adds a music clip.
@@ -2841,28 +2830,11 @@ void MainComponent::resized() {
     dropArea_.setBounds(voiceLane);
     dropArea_.setVisible(analyzingMedia_ || !engine_.hasAudio());
     dropArea_.toFront(false);
-    r.removeFromTop(8);
 
-    if (!musicSectionExpanded_) {
-        // "Always hidden": no section and no entry point at all.
-        if (musicSectionMode_ != MusicSectionMode::AlwaysOff) {
-            // Foldable + collapsed: a small left-aligned button, sitting under the
-            // "Voice" label at the left of the timeline, shares its row with
-            // help/progress so the collapsed UI stays compact.
-            auto toggleRow = r.removeFromTop(kMusicToggleBarHeight);
-            helpButton_.setBounds(toggleRow.removeFromRight(22).withSizeKeepingCentre(22, 18));
-            toggleRow.removeFromRight(6);
-            auto addMusicArea = toggleRow.removeFromLeft(168);
-            musicSectionToggle_.setBounds(addMusicArea.withSizeKeepingCentre(168, 22));
-            progressBar_.setBounds(toggleRow.withTrimmedTop((kMusicToggleBarHeight - kBottomRowHeight) / 2)
-                                            .withHeight(kBottomRowHeight));
-            r.removeFromTop(8);
-            return;
-        }
-        layoutBottomRow(r.removeFromTop(kBottomRowHeight));
+    if (!musicSectionExpanded_)
         return;
-    }
 
+    r.removeFromTop(8);
     // Background-music section: equal-width left/right columns (three 80px pot
     // slots each) with the duck monitor centered in the space between them.
     auto musicArea = r.removeFromTop(kMusicControlsHeight);
@@ -2905,9 +2877,4 @@ void MainComponent::resized() {
                  duckFilterLabel_, duckFilterSlider_, labelHeight);
 
     duckView_.setBounds(screenCol.reduced(8, 4));
-    r.removeFromTop(8);
-
-    // The Pro controls now live in the settings window (see SettingsComponent),
-    // so resized() no longer lays them out here.
-    layoutBottomRow(r.removeFromTop(kBottomRowHeight));
 }

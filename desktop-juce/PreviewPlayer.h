@@ -58,7 +58,8 @@ public:
     void setNoiseReductionAmount(double amount);
     void setInputLoudness(double lufs) { chain_.setInputLoudness(lufs); }
 
-    void start();
+    enum class StartFrom { Playhead, LastStart };
+    void start(StartFrom from = StartFrom::Playhead);
     void stop();
     bool isPlaying() const { return playing_.load(); }
     void setShowAfter(bool showAfter) { showAfter_.store(showAfter); }
@@ -80,7 +81,7 @@ public:
     // Live meters (positive dB of gain reduction).
     float fastCompReductionDb() const { return chain_.fastCompReductionDb(); }
     float glueCompReductionDb() const { return chain_.glueCompReductionDb(); }
-    float deEssReductionDb() const { return chain_.deEssReductionDb(); }
+    vc::SibilanceReading readSibilance(bool audible) { return chain_.readSibilance(audible); }
     float limiterReductionDb() const { return chain_.limiterReductionDb(); }
     double loudnessGainDb() const { return chain_.loudnessGainDb(); }
     float rmsLevelDb() const { return rmsLevelDb_.load(std::memory_order_relaxed); }
@@ -132,7 +133,8 @@ private:
     double sourceRate_ = 48000.0;
     double deviceRate_ = 48000.0;
     int blockSize_ = 512;
-    double readPos_ = 0.0; // source samples; audio thread only
+    double readPos_ = 0.0; // source frames
+    double lastStart_ = -1.0; // unset until the first play on this source
     double rmsLin_ = 0.0;  // audio thread only
     double peakLin_ = 0.0; // audio thread only
 

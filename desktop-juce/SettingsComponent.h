@@ -12,6 +12,8 @@
 class SettingsComponent : public juce::Component {
 public:
     SettingsComponent();
+    void showHelp(bool shortcuts = false);
+    bool keyPressed(const juce::KeyPress& key) override;
 
     // General tab (the default tab): app-wide preferences plus audio output —
     // the background-music behaviour combo, the "follow system" toggle and the
@@ -29,7 +31,7 @@ public:
         std::vector<ProPair> pairs;
         int columns = 2;
     };
-    void setProControls(std::vector<ProSection> sections, juce::Button& resetButton);
+    void setProControls(std::vector<ProSection> sections, juce::Button& resetButton, juce::Button& softSpeechButton);
 
     // Project tab: a read-only report of what was analysed and decided for the
     // loaded media (loudness, detected fundamental, auto-EQ, etc.). Owned here —
@@ -47,9 +49,9 @@ public:
 
     // Natural size; used to size the hosting DialogWindow.
     static constexpr int kWidth = 520;
-    // Pro tab drives height: tab bar (30) + page pad (24) + footer (36) + three
-    // encoder rows (88 each) + two section separators (21 each) = 396.
-    static constexpr int kHeight = 396;
+    // Pro tab drives height: tab bar (30) + page pad (24) + footer (36) + four
+    // encoder rows (88 each) + two section separators (21 each) = 484.
+    static constexpr int kHeight = 484;
 
 private:
     // A bare page whose layout is delegated to a std::function so the two very
@@ -65,7 +67,7 @@ private:
     public:
         void paint(juce::Graphics& g) override {
             g.setColour(juce::Colours::white.withAlpha(0.12f));
-            const float y = getHeight() * 0.5f;
+            const float y = static_cast<float>(getHeight()) * 0.5f;
             g.drawLine(0.0f, y, static_cast<float>(getWidth()), y, 1.0f);
         }
     };
@@ -82,6 +84,8 @@ private:
     Page projectPage_;
     Page generalPage_;
     Page proPage_;
+    Page helpPage_;
+    juce::TextEditor helpInfo_;
     Page aboutPage_;
     juce::TextEditor projectInfo_;
     juce::Label aboutTitle_, aboutBlurb_, creditsHeader_, aboutLicenseNote_;

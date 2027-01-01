@@ -9,26 +9,94 @@ SettingsComponent::SettingsComponent() {
     tabs_.addTab("General", pageColour, &generalPage_, false);
     tabs_.addTab("Project", pageColour, &projectPage_, false);
     tabs_.addTab("Pro", pageColour, &proPage_, false);
+    tabs_.addTab("Help", pageColour, &helpPage_, false);
     tabs_.addTab("About", pageColour, &aboutPage_, false);
     tabs_.setCurrentTabIndex(0); // General is the default tab
     addAndMakeVisible(tabs_);
 
-    projectInfo_.setMultiLine(true);
-    projectInfo_.setReadOnly(true);
-    projectInfo_.setCaretVisible(false);
-    projectInfo_.setScrollbarsShown(true);
-    projectInfo_.setPopupMenuEnabled(false);
-    projectInfo_.setFont(juce::Font(juce::FontOptions(13.0f)));
-    projectInfo_.setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff14161b));
-    projectInfo_.setColour(juce::TextEditor::outlineColourId, juce::Colours::transparentBlack);
-    projectInfo_.setColour(juce::TextEditor::focusedOutlineColourId, juce::Colours::transparentBlack);
-    projectInfo_.setColour(juce::TextEditor::textColourId, juce::Colours::white.withAlpha(0.85f));
+    for (auto* editor : { &projectInfo_, &helpInfo_ }) {
+        editor->setMultiLine(true);
+        editor->setReadOnly(true);
+        editor->setCaretVisible(false);
+        editor->setScrollbarsShown(true);
+        editor->setPopupMenuEnabled(false);
+        editor->setFont(juce::Font(juce::FontOptions(13.0f)));
+        editor->setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff14161b));
+        editor->setColour(juce::TextEditor::outlineColourId, juce::Colours::transparentBlack);
+        editor->setColour(juce::TextEditor::focusedOutlineColourId, juce::Colours::transparentBlack);
+        editor->setColour(juce::TextEditor::textColourId, juce::Colours::white.withAlpha(0.85f));
+    }
     projectInfo_.setText("No project loaded.", juce::dontSendNotification);
     projectPage_.addAndMakeVisible(projectInfo_);
     projectPage_.layout = [this](juce::Rectangle<int> r) {
         projectInfo_.setBounds(r.reduced(12));
     };
     projectPage_.resized();
+
+    helpPage_.addAndMakeVisible(helpInfo_);
+    helpPage_.layout = [this](juce::Rectangle<int> r) {
+        helpInfo_.setBounds(r.reduced(12));
+    };
+    helpPage_.resized();
+    helpInfo_.setIndents(12, 10);
+    helpInfo_.setText(juce::String::fromUTF8(
+        "Voice Control - User Guide\n"
+        "================================\n\n"
+        "1. Load a voice recording\n"
+        "   Drag an audio or video file onto the Voice lane (or click it to "
+        "browse). Voice Control analyses the file, then plays it back cleaned up "
+        "in real time.\n\n"
+        "2. Shape the voice\n"
+        "   - Intensity controls compression and de-essing. Tone adjusts the analysed EQ.\n"
+        "   - Tone: darker to brighter tonal balance.\n"
+        "   - Noise reduction: how much background noise is removed.\n"
+        "   Press Play (or the spacebar) to audition. Use Bypass to compare with "
+        "the untouched original. The meters show compression, de-essing, limiting "
+        "and output level.\n"
+        "   De-ess shows the measured reduction across 2.5–10 kHz. Gold and orange "
+        "show how much of the removed energy came from 2.5–6 and 6–10 kHz. "
+        "Turn the De-ess knob to soften sharp sounds and sibilants. The Output knob blends "
+        "from the gain-compensated voice level to full matching at -18 LUFS. "
+        "Double-click to reset De-ess to 100% and Output to 50%. Adjust Release in Settings > Pro.\n\n"
+        "3. Add background music (optional)\n"
+        "   Click Add background music to reveal the music lane and its "
+        "controls, then drop a music file onto the Background lane. Drag clips to "
+        "move them, drag the edges to trim, and drag the top corners to set "
+        "fades.\n"
+        "   - Volume / Clip volume: overall and per-clip levels.\n"
+        "   - Mute: silence the music to check the voice alone.\n"
+        "   - Auto volume: automatically dips the music under the voice. "
+        "Tune look-ahead, reduction and mid-focus.\n"
+        "   Use Hide to fold the section away again. In Settings > General you "
+        "can make the section always shown, always hidden, or foldable.\n\n"
+        "4. Export\n"
+        "   Click Export to render the result. If the source was a video, the "
+        "cleaned audio is muxed back into it.\n\n"
+        "5. Projects\n"
+        "   Work is autosaved. Use File > Projects to manage saved sessions; "
+        "File > Save Project to store the current one.\n\n"
+        "Keyboard shortcuts\n"
+        "   Space - Play / pause\n"
+        "   Shift+Space - Replay from the last start point\n"
+        "   Cmd/Ctrl+N - New project\n"
+        "   Cmd/Ctrl+O - Open projects\n"
+        "   F1 - Open Settings > Help\n"
+        "   Cmd/Ctrl+S - Save project\n"),
+        juce::dontSendNotification);
+    helpInfo_.setCaretPosition(0);
+}
+
+void SettingsComponent::showHelp(bool shortcuts) {
+    tabs_.setCurrentTabIndex(tabs_.getTabNames().indexOf("Help"));
+    helpInfo_.setCaretPosition(shortcuts ? helpInfo_.getTotalNumChars() : 0);
+    helpInfo_.scrollEditorToPositionCaret(0, shortcuts ? helpInfo_.getHeight() - 30 : 0);
+}
+
+bool SettingsComponent::keyPressed(const juce::KeyPress& key) {
+    if (key != juce::KeyPress::F1Key)
+        return false;
+    showHelp();
+    return true;
 }
 
 void SettingsComponent::setProjectInfo(const juce::String& text) {
@@ -88,7 +156,7 @@ void SettingsComponent::setAboutInfo(const juce::String& version) {
           "juce.com",
           "https://juce.com" },
         { "Audio/video I/O - FFmpeg",
-          "Media import and export, ffmpeg.org",
+          "FFmpeg 7.1.6, LGPL 2.1 or later · LAME and Opus",
           "ffmpeg.org",
           "https://ffmpeg.org" },
     };
@@ -203,7 +271,7 @@ void SettingsComponent::setGeneralControls(juce::Label& musicModeLabel,
     generalPage_.resized();
 }
 
-void SettingsComponent::setProControls(std::vector<ProSection> sections, juce::Button& resetButton) {
+void SettingsComponent::setProControls(std::vector<ProSection> sections, juce::Button& resetButton, juce::Button& softSpeechButton) {
     proSections_ = std::move(sections);
     proSectionHeaders_.clear();
     proSectionSeparators_.clear();
@@ -233,9 +301,10 @@ void SettingsComponent::setProControls(std::vector<ProSection> sections, juce::B
                 proPage_.addAndMakeVisible(*pair.slider);
         }
     }
+    proPage_.addAndMakeVisible(softSpeechButton);
     proPage_.addAndMakeVisible(resetButton);
 
-    proPage_.layout = [this, &resetButton](juce::Rectangle<int> r) {
+    proPage_.layout = [this, &resetButton, &softSpeechButton](juce::Rectangle<int> r) {
         r.reduce(16, 12);
 
         constexpr int kFooterHeight = 36;
@@ -246,6 +315,7 @@ void SettingsComponent::setProControls(std::vector<ProSection> sections, juce::B
         constexpr int kSectionTopGap = 10;
 
         auto footer = r.removeFromBottom(kFooterHeight);
+        softSpeechButton.setBounds(footer.removeFromLeft(120).withSizeKeepingCentre(120, 28));
         resetButton.setBounds(footer.removeFromRight(90).withSizeKeepingCentre(90, 28));
 
         auto placeKnob = [&](juce::Rectangle<int> cell, const ProPair& pair) {

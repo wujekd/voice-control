@@ -5,6 +5,8 @@
 #include "AudioBuffer.h"        // vc::AudioBuffer
 #include "DenoiseStreamer.h"    // vc::DenoiseStreamer (real-time denoise)
 #include "Eq.h"                 // vc::EqBand
+#include "LoadProgress.h"
+#include "IntensityPreview.h"
 #include "MusicClip.h"
 #include "Presets.h"            // vc::Preset, vc::Tone, vc::ChainParams
 #include "SpectrumAnalyzer.h"   // vc::SpectrumResult
@@ -20,7 +22,7 @@ class ProcessingEngine {
 public:
     // Decodes a video OR audio file's audio to the "before" buffer (via a temp
     // WAV). Returns false and fills `error` on failure. Slow (calls ffmpeg).
-    bool loadMedia(const juce::File& media, juce::String& error);
+    bool loadMedia(const juce::File& media, juce::String& error, LoadProgress& progress);
     void clear();
 
     // Runs the chain for the given params, producing the "after" buffer.
@@ -30,7 +32,7 @@ public:
     // audio back into the video; for an audio source it writes an audio file
     // (format inferred from the output extension). Slow (calls ffmpeg).
     bool exportTo(const juce::File& output, const vc::ChainParams& params,
-                  bool muxVideo, juce::String& error);
+                  bool muxVideo, bool h264, bool replace, juce::String& error);
 
     bool addMusicClip(const juce::File& audioFile, juce::String& error);
     void setMusicClipParams(int index, double startSeconds, double sourceOffsetSeconds, double gainDb,
@@ -52,6 +54,7 @@ public:
     std::vector<vc::EqBand> autoEqBands(double strength) const;
 
     // Detected voice fundamental (Hz); 0 when unknown / not speech.
+    double tonePitchHz() const { return tonePitchHz_; }
     double voiceFundamentalHz() const { return voiceFundamentalHz_; }
     vc::SpectrumResult previewSpectrum(double noiseReductionAmount) const;
 
@@ -61,6 +64,7 @@ public:
     bool hasProcessed() const { return processedReady_; }
     const juce::AudioBuffer<float>& beforeBuffer() const { return beforeJuce_; }
     const juce::AudioBuffer<float>& afterBuffer() const { return afterJuce_; }
+    const std::vector<float>& voiceWaveformRms() const { return voiceWaveformRms_; }
     const std::vector<float>& voiceWaveformPeaks() const { return voiceWaveformPeaks_; }
     const std::vector<float>& processedVoiceWaveformPeaks() const { return processedVoiceWaveformPeaks_; }
     // Linear gain that maps the raw stored peaks to the loudness-normalized
@@ -94,7 +98,9 @@ public:
     // and limiter disabled). The live chain uses `target - this` as its gain so
     // the preview hits the loudness target despite the compression. Runs an
     // offline pass on a copy of the input; call off the audio thread.
-    double measureChainLoudness(const vc::ChainParams& params) const;
+    double measureChainLoudness(const vc::ChainParams& params, vc::IntensityProfile& profile) const;
+    void updateIntensityPreview(vc::IntensityPreview& preview, const vc::ChainParams& params,
+                                double amount) const;
     vc::SpectrumResult analyzeProcessedVoiceSpectrum(const vc::ChainParams& params) const;
     juce::File sourceFile() const { return sourceFile_; }
     bool sourceHasVideo() const { return sourceHasVideo_; }
@@ -110,7 +116,8 @@ public:
     bool hasIntensityLoudnessRefs() const { return hasIntensityRefs_; }
     double intensityMinLoudnessRef() const { return intensityMinLoudnessRef_; }
     double intensityMaxLoudnessRef() const { return intensityMaxLoudnessRef_; }
-    void setIntensityLoudnessRefs(double minRef, double maxRef);
+    void setIntensityLoudnessRefs(double minRef, double maxRef,
+                                  vc::IntensityProfile low, vc::IntensityProfile high);
 
     juce::var makeAnalysisCacheState() const;
     void setProjectAnalysisCache(const juce::var& state);
@@ -118,7 +125,8 @@ public:
 
 private:
     static juce::AudioBuffer<float> toJuce(const vc::AudioBuffer& src);
-    static std::vector<float> computeWaveformPeaks(const vc::AudioBuffer& src, int columns);
+    static std::vector<float> computeWaveformPeaks(const vc::AudioBuffer& src, int columns,
+                                                    std::vector<float>* rms = nullptr);
     static vc::AudioBuffer blendNoiseReduction(const vc::AudioBuffer& original,
                                                const vc::AudioBuffer& denoised,
                                                double amount);
@@ -132,7 +140,7 @@ private:
     vc::DenoiseStreamer streamer_;
     juce::AudioBuffer<float> beforeJuce_;
     juce::AudioBuffer<float> afterJuce_;
-    std::vector<float> voiceWaveformPeaks_;
+    std::vector<float> voiceWaveformPeaks_, voiceWaveformRms_;
     std::vector<float> processedVoiceWaveformPeaks_;
     bool processedReady_ = false;
     juce::File sourceFile_;
@@ -141,6 +149,7 @@ private:
     double musicMasterGainDb_ = 0.0;
     vc::SpectrumResult spectrum_;
     vc::SpectrumResult drySpectrum_;
+    double tonePitchHz_ = 0.0;
     double voiceFundamentalHz_ = 0.0;
     std::vector<vc::EqBand> autoEqBands_;
     bool voiceProfileUsesDenoised_ = false;
@@ -148,6 +157,7 @@ private:
     double inputPeakDb_ = -120.0;
     double intensityMinLoudnessRef_ = 0.0;
     double intensityMaxLoudnessRef_ = 0.0;
+    vc::IntensityProfile lowProfile_, highProfile_;
     bool hasIntensityRefs_ = false;
     bool denoisedAudioSaved_ = false;
     double lastInputLufs_ = 0.0;
