@@ -3,6 +3,7 @@
 #include <juce_gui_extra/juce_gui_extra.h>
 
 #include "Theme.h"
+#include "SibilanceMeter.h"
 
 namespace {
 
@@ -155,6 +156,10 @@ void drawDualLevelStrip(juce::Graphics& g, juce::Rectangle<float> track,
 
 } // namespace
 
+// Display only, at the 30 Hz UI refresh rate. A 250 ms time constant
+// keeps short reductions visible without slowing the audio processors.
+constexpr float kMeterRelease = 0.125f;
+
 // Gain-reduction meter with encoder-style LED dots.
 class GrMeter : public juce::Component {
 public:
@@ -163,7 +168,7 @@ public:
 
     void setReduction(float reductionDb) {
         const float target = juce::jlimit(0.0f, maxDb_, reductionDb);
-        displayed_ += (target - displayed_) * (target > displayed_ ? 0.6f : 0.25f);
+        displayed_ += (target - displayed_) * (target > displayed_ ? 0.6f : kMeterRelease);
         repaint();
     }
 
@@ -181,41 +186,52 @@ private:
     float displayed_ = 0.0f;
 };
 
-// Glue (green) + peak (cyan) compression stacked on one LED strip.
-class CompMeter : public juce::Component {
+// Shared LED strip for the compressor stages and the two de-essing bands.
+class StackedMeter : public juce::Component, public juce::SettableTooltipClient {
 public:
-    CompMeter(juce::String label, float maxDb,
-              juce::Colour glueColour, juce::Colour peakColour)
+    StackedMeter(juce::String label, float maxDb,
+              juce::Colour frontColour, juce::Colour backColour)
         : label_(std::move(label)), maxDb_(maxDb),
-          glueColour_(glueColour), peakColour_(peakColour) {}
+          frontColour_(frontColour), backColour_(backColour) {}
+
+    void setSibilance(const vc::SibilanceReading& reading) {
+        const float total = reading.combined.valid ? juce::jmax(0.0f, reading.combined.db) : 0.0f;
+        const float previous = frontDisplayed_ + backDisplayed_;
+        const float speed = total > previous ? 0.9f : kMeterRelease;
+        // Smooth both portions together so a change of dominant band
+        // cannot inflate the displayed total.
+        frontDisplayed_ += (total * reading.lowerShare - frontDisplayed_) * speed;
+        backDisplayed_ += (total * (1.0f - reading.lowerShare) - backDisplayed_) * speed;
+        repaint();
+    }
 
     void setReductions(float glueDb, float peakDb) {
         const float glueTarget = juce::jlimit(0.0f, maxDb_, glueDb);
-        glueDisplayed_ += (glueTarget - glueDisplayed_) * (glueTarget > glueDisplayed_ ? 0.6f : 0.25f);
+        frontDisplayed_ += (glueTarget - frontDisplayed_) * (glueTarget > frontDisplayed_ ? 0.6f : kMeterRelease);
         const float peakTarget = juce::jlimit(0.0f, maxDb_, peakDb);
-        peakDisplayed_ += (peakTarget - peakDisplayed_) * (peakTarget > peakDisplayed_ ? 0.6f : 0.25f);
+        backDisplayed_ += (peakTarget - backDisplayed_) * (peakTarget > backDisplayed_ ? 0.6f : kMeterRelease);
         repaint();
     }
 
     void paint(juce::Graphics& g) override {
-        const juce::Colour readout = glueDisplayed_ >= peakDisplayed_
-            ? glueColour_.brighter(0.12f) : peakColour_.brighter(0.10f);
+        const juce::Colour readout = frontDisplayed_ >= backDisplayed_
+            ? frontColour_.brighter(0.12f) : backColour_.brighter(0.10f);
         drawLabelAndValue(g, getLocalBounds(), label_,
-                          juce::String(glueDisplayed_ + peakDisplayed_, 1) + " dB", readout);
+                          juce::String(frontDisplayed_ + backDisplayed_, 1) + " dB", readout);
 
         const float invMax = maxDb_ > 0.0f ? (1.0f / maxDb_) : 0.0f;
-        const float glueFrac = glueDisplayed_ * invMax;
-        const float totalFrac = (glueDisplayed_ + peakDisplayed_) * invMax;
-        drawStackedStrip(g, ledStripArea(getLocalBounds()), glueFrac, totalFrac,
-                         glueColour_, peakColour_);
+        const float frontFrac = frontDisplayed_ * invMax;
+        const float totalFrac = (frontDisplayed_ + backDisplayed_) * invMax;
+        drawStackedStrip(g, ledStripArea(getLocalBounds()), frontFrac, totalFrac,
+                         frontColour_, backColour_);
     }
 
 private:
     juce::String label_;
     float maxDb_ = 12.0f;
-    juce::Colour glueColour_, peakColour_;
-    float glueDisplayed_ = 0.0f;
-    float peakDisplayed_ = 0.0f;
+    juce::Colour frontColour_, backColour_;
+    float frontDisplayed_ = 0.0f;
+    float backDisplayed_ = 0.0f;
 };
 
 // Output level meter: peak LEDs behind, RMS LEDs in front.
@@ -228,10 +244,10 @@ public:
 
     void setLevels(float rmsDb, float peakDb) {
         const float rmsTarget = juce::jlimit(minDb_, maxDb_, rmsDb);
-        rmsDb_ += (rmsTarget - rmsDb_) * (rmsTarget > rmsDb_ ? 0.35f : 0.12f);
+        rmsDb_ += (rmsTarget - rmsDb_) * (rmsTarget > rmsDb_ ? 0.35f : 0.085f);
 
         const float peakTarget = juce::jlimit(minDb_, maxDb_, peakDb);
-        peakDb_ += (peakTarget - peakDb_) * (peakTarget > peakDb_ ? 0.9f : 0.5f);
+        peakDb_ += (peakTarget - peakDb_) * (peakTarget > peakDb_ ? 0.9f : kMeterRelease);
 
         repaint();
     }

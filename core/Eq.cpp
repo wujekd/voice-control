@@ -1,4 +1,5 @@
 #include "Eq.h"
+#include "PitchDetector.h"
 
 #include <algorithm>
 #include <cmath>
@@ -10,6 +11,10 @@ namespace {
 struct BalanceBands {
     double lowRel = 0.0;
     double mudRel = 0.0;
+    double warmthRel = 0.0;
+    double clarityRel = 0.0;
+    double midRel = 0.0;
+    double trebleRel = 0.0;
     double presRel = 0.0;
     double airRel = 0.0;
 };
@@ -43,6 +48,10 @@ BalanceBands measureBalanceBands(const SpectrumResult& spectrum, const BalanceLa
     return {
         spectrum.bandDb(layout.lowLo, layout.lowHi)   - anchor,
         spectrum.bandDb(layout.mudLo, layout.mudHi)   - anchor,
+        spectrum.bandDb(160.0, 315.0)                 - anchor,
+        spectrum.bandDb(2500.0, 5000.0)               - anchor,
+        spectrum.bandDb(1250.0, 2500.0)              - anchor,
+        spectrum.bandDb(5000.0, 10000.0)             - anchor,
         spectrum.bandDb(3000.0, 6000.0)               - anchor,
         spectrum.bandDb(8000.0, 14000.0)              - anchor,
     };
@@ -50,179 +59,128 @@ BalanceBands measureBalanceBands(const SpectrumResult& spectrum, const BalanceLa
 
 } // namespace
 
-std::vector<EqBand> tonePresetBands(Tone tone) {
+double tonePitchHz(const PitchResult& pitch) {
+    // A few periodic frames in noise, or two widely separated speakers,
+    // should not move the shelf for the entire recording.
+    if (!pitch.valid || pitch.voicedFrames < 16 || !(pitch.confidence >= 0.20)
+        || !(pitch.f0Hz >= 70 && pitch.f0Hz <= 500)
+        || !(pitch.lowerQuartileHz > 0 && pitch.lowerQuartileHz <= pitch.f0Hz
+             && pitch.upperQuartileHz >= pitch.f0Hz
+             && pitch.upperQuartileHz <= 1.6 * pitch.lowerQuartileHz))
+        return 0.0;
+    return pitch.f0Hz;
+}
+
+std::vector<EqBand> tonePresetBands(Tone tone, double pitchHz) {
     switch (tone) {
         case Tone::Warm:
-            return toneAmountBands(-1.0);
+            return toneAmountBands(-1.0, pitchHz);
         case Tone::Crisp:
-            return toneAmountBands(1.0);
+            return toneAmountBands(1.0, pitchHz);
         case Tone::Natural:
         default:
             return {};
     }
 }
 
-std::vector<EqBand> toneAmountBands(double amount) {
+std::vector<EqBand> toneAmountBands(double amount, double pitchHz) {
     amount = std::clamp(amount, -1.0, 1.0);
     if (std::fabs(amount) < 0.001)
         return {};
 
+    // Keep the original bass response for low voices. At 1.2 F0 the
+    // Warm shelf delivers about +2 dB at F0 and only +0.35 dB at 2 F0.
+    const double floorHz = amount < 0.0 ? 180.0 : 220.0;
+    const double shelfHz = std::isfinite(pitchHz)
+        ? std::clamp(1.2 * pitchHz, floorHz, 360.0) : floorHz;
     if (amount < 0.0) {
         const double s = -amount;
         return {
-            { EqBand::Type::LowShelf,  180.0,  3.0 * s,  0.7071 }, // body
+            { EqBand::Type::LowShelf,  shelfHz,  3.0 * s,  0.7071 }, // body
             { EqBand::Type::HighShelf, 7000.0, -2.0 * s, 0.7071 }, // soften
         };
     }
 
     return {
-        { EqBand::Type::LowShelf,  220.0,  -1.5 * amount, 0.7071 }, // trim mud
+        { EqBand::Type::LowShelf,  shelfHz,  -1.5 * amount, 0.7071 }, // trim mud
         { EqBand::Type::HighShelf, 6000.0,  4.0 * amount, 0.7071 }, // air
     };
 }
 
-// Smoothly fades a band's gain in over the [0, deadzone] window instead of
-// gating it on/off at the threshold. A hard gate made a band snap from absent
-// to its full threshold gain (e.g. the high-shelf air boost jumping in as
-// intensity crossed the activation point — an audible click). smoothstep keeps
-// the gain continuous (and C1) at the deadzone while leaving larger gains
-// untouched.
-double softGateGain(double gain, double deadzone) {
-    const double mag = std::fabs(gain);
-    if (mag >= deadzone)
-        return gain;
-    const double t = mag / deadzone;
-    return gain * (t * t * (3.0 - 2.0 * t));
-}
+// Average power per bin is naturally higher in the narrow fundamental
+// region than across the entire speech core. Allow a wide neutral range.
+static void addCorrections(std::vector<EqBand>& bands, const BalanceLayout& layout,
+                           const BalanceBands& voice, const BalanceBands& dry,
+                           double strength, bool pitched, double boostScale) {
+    auto add = [&](EqBand::Type type, double hz, double db, double q) {
+        if (std::abs(db) >= 0.1) bands.push_back({type, hz, db, q});
+    };
+    const double body = std::max(voice.lowRel, dry.lowRel);
+    if (voice.lowRel > 15.0) {
+        add(EqBand::Type::LowShelf, layout.lowShelfFreq,
+            -std::min(5.0, strength * (voice.lowRel - 15.0)), 0.7071);
+    } else if (pitched && body < 10.0 && std::min(voice.lowRel, dry.lowRel) > -10.0) {
+        // As the fundamental enters the low mids, avoid boosting the same
+        // region we may need to attenuate for clarity.
+        const double separation = std::clamp((250.0 - layout.lowShelfFreq) / 90.0, 0.0, 1.0);
+        add(EqBand::Type::Peak, layout.lowShelfFreq,
+            boostScale * separation * std::min(3.0, 1.8 * strength * (10.0 - body)), 1.15);
+    }
 
-// vc::applyIntensity caps baseAutoEqStrength here (intensity = 1.0).
-constexpr double kStrengthMax = 0.60;
+    // Treat weak articulation separately from missing high frequencies.
+    // Require agreement across the dry and denoised profiles in both windows.
+    const double clarity = std::max(voice.clarityRel, dry.clarityRel);
+    const double presence = std::max(voice.presRel, dry.presRel);
+    const double confidence = std::clamp(1.0 - std::abs(voice.clarityRel - dry.clarityRel) / 6.0, 0.0, 1.0);
+    const double deficit = std::min(-11.0 - clarity, -12.0 - presence);
+    const double lift = boostScale * std::min(3.0, strength * 1.8 * std::max(0.0, deficit)) * confidence
+                      * std::clamp((std::min(voice.clarityRel, dry.clarityRel) + 22.0) / 3.0, 0.0, 1.0);
 
-// Corrective gain for one band. Cuts scale linearly with strength. Boosts also
-// scale linearly, but the per-unit deficit is capped so the boost reaches its
-// ceiling exactly at full intensity and glides smoothly below it — without the
-// cap a large deficit would hit the clamp partway up the knob and then stop
-// responding (the presence/air bands saturating around half intensity).
-double correctiveGain(double target, double measuredRel, double strength, double maxBoost) {
-    const double deficit = target - measuredRel;
-    if (deficit <= 0.0)
-        return deficit * strength;
-    const double perUnit = std::min(deficit, maxBoost / kStrengthMax);
-    return perUnit * strength;
+    // Low-mid resonances and excessive warmth overlap. Choose one correction
+    // so the two detectors cannot stack cuts on a single vocal harmonic.
+    const double excess = std::min(voice.mudRel - 7.0, voice.mudRel - voice.midRel - 14.5);
+    const double resonance = std::clamp(1.6 * strength * excess, 0.0, 5.0);
+    const double warmth = std::min(voice.warmthRel, dry.warmthRel);
+    const double masking = std::clamp((warmth - 7.0) * 0.75, 0.0, 2.4) * lift / 3.0;
+    if (masking > resonance)
+        add(EqBand::Type::Peak, 310, -masking, 0.8);
+    else
+        add(EqBand::Type::Peak, layout.mudPeakFreq, -resonance, 0.85);
+
+    if (voice.presRel > -7.0)
+        add(EqBand::Type::Peak, 4000, -std::min(4.0, (voice.presRel + 7.0) * strength), 0.9);
+    else
+        add(EqBand::Type::Peak, 2800, lift, 0.95);
+
+    // High shelves only tame excess. A natural top-octave rolloff does
+    // not justify a shelf boost, especially over hiss or codec artifacts.
+    const double brightness = std::min(voice.trebleRel + 18.0, voice.trebleRel - voice.midRel + 11.0);
+    if (voice.airRel > -12.0)
+        add(EqBand::Type::HighShelf, 8000, -std::min(4.0, (voice.airRel + 12.0) * strength), 0.7071);
+    else if (brightness > 0.0)
+        add(EqBand::Type::HighShelf, 5500, -std::min(4.0, brightness * strength), 0.7071);
 }
 
 std::vector<EqBand> computeAutoEqBands(const SpectrumResult& spectrum, double strength, double f0) {
-    std::vector<EqBand> bands;
-    if (!spectrum.valid) return bands;
-
-    strength = std::clamp(strength, 0.0, 1.0);
-
-    const auto layout = layoutFor(f0);
-    const auto balance = measureBalanceBands(spectrum, layout);
-
-    // Target balance for clean speech (relative to anchor). Favour low-end
-    // control; high bands sit naturally well below the anchor.
-    constexpr double lowTarget  = -2.0;
-    constexpr double mudTarget  = -1.0;
-    constexpr double presTarget = -3.0;
-    constexpr double airTarget  = -10.0;
-
-    constexpr double kDeadzone = 1.0;
-    constexpr double kMaxCut = 6.0;      // generous cuts (controlling excess is safe)
-    constexpr double kMaxBoost = 4.0;    // conservative boosts
-    constexpr double kMaxPresBoost = 2.5; // keep the presence bump from getting harsh
-    constexpr double kMaxAirBoost = 2.5;  // the high shelf is broad; keep the top gentle
-    constexpr double kEmptyFloor = -18.0; // below this a band is ~empty: don't boost it
-
-    auto add = [&](EqBand::Type type, double freq, double q, double measuredRel,
-                   double target, double maxBoost) {
-        double gain = correctiveGain(target, measuredRel, strength, maxBoost);
-        // Never boost a near-empty band (would just amplify noise/hiss).
-        if (measuredRel < kEmptyFloor) gain = std::min(gain, 0.0);
-        gain = std::clamp(gain, -kMaxCut, maxBoost);
-        gain = softGateGain(gain, kDeadzone);
-        if (std::fabs(gain) >= 0.05)
-            bands.push_back({ type, freq, gain, q });
-    };
-
-    add(EqBand::Type::LowShelf,  layout.lowShelfFreq, 0.7071, balance.lowRel,  lowTarget,  kMaxBoost);
-    add(EqBand::Type::Peak,      layout.mudPeakFreq,  0.9,    balance.mudRel,  mudTarget,  kMaxBoost);
-    add(EqBand::Type::Peak,      4000.0,              0.9,    balance.presRel, presTarget, kMaxPresBoost);
-    add(EqBand::Type::HighShelf, 8000.0,              0.7071, balance.airRel,  airTarget,  kMaxAirBoost);
-
-    return bands;
+    return computeNoiseAwareAutoEqBands(spectrum, spectrum, strength, f0);
 }
 
 std::vector<EqBand> computeNoiseAwareAutoEqBands(const SpectrumResult& voiceSpectrum,
                                                  const SpectrumResult& drySpectrum,
                                                  double strength, double f0) {
-    if (!voiceSpectrum.valid)
-        return computeAutoEqBands(drySpectrum, strength, f0);
-    if (!drySpectrum.valid)
-        return computeAutoEqBands(voiceSpectrum, strength, f0);
-
+    const auto& voice = voiceSpectrum.valid ? voiceSpectrum : drySpectrum;
+    if (!voice.valid) return {};
+    const auto layout = layoutFor(f0);
+    if (voice.bandDb(layout.anchorLo, layout.anchorHi) <= -110.0) return {};
+    const auto profile = measureBalanceBands(voice, layout);
+    const auto dry = drySpectrum.valid ? measureBalanceBands(drySpectrum, layout) : profile;
     std::vector<EqBand> bands;
     strength = std::clamp(strength, 0.0, 1.0);
-
-    const auto layout = layoutFor(f0);
-    const auto voice = measureBalanceBands(voiceSpectrum, layout);
-    const auto dry = measureBalanceBands(drySpectrum, layout);
-
-    constexpr double lowTarget  = -2.0;
-    constexpr double mudTarget  = -1.0;
-    constexpr double presTarget = -3.0;
-    constexpr double airTarget  = -10.0;
-
-    constexpr double kDeadzone = 1.0;
-    constexpr double kMaxCut = 6.0;
-    constexpr double kMaxBoost = 4.0;
-    constexpr double kMaxPresBoost = 2.5; // keep the presence bump from getting harsh
-    constexpr double kMaxAirBoost = 2.5;  // the high shelf is broad; keep the top gentle
-    constexpr double kEmptyFloor = -18.0;
-
-    auto backgroundBoostScale = [](double voiceRel, double dryRel, double target) {
-        double scale = 1.0;
-
-        // If the dry signal already has enough energy in this band, boosting
-        // the isolated voice would mostly brighten whatever noise reduction
-        // later blends back in.
-        if (dryRel >= target - 0.5)
-            scale *= 0.25;
-
-        // If denoise removed a lot from the band, assume the missing energy was
-        // background content and become progressively more conservative.
-        const double removedByDenoise = dryRel - voiceRel;
-        if (removedByDenoise > 2.0)
-            scale *= std::clamp(1.0 - (removedByDenoise - 2.0) / 8.0, 0.0, 1.0);
-
-        return scale;
-    };
-
-    auto add = [&](EqBand::Type type, double freq, double q, double voiceRel,
-                   double dryRel, double target, bool riskyBoost, double maxBoost) {
-        double gain = correctiveGain(target, voiceRel, strength, maxBoost);
-        if (voiceRel < kEmptyFloor)
-            gain = std::min(gain, 0.0);
-
-        if (gain > 0.0 && riskyBoost)
-            gain *= backgroundBoostScale(voiceRel, dryRel, target);
-
-        // Low boosts can bring up rumble just as easily as body. If the original
-        // signal is already low-heavy, do not add more low end.
-        if (gain > 0.0 && type != EqBand::Type::Peak && dryRel >= target)
-            gain = 0.0;
-
-        gain = std::clamp(gain, -kMaxCut, maxBoost);
-        gain = softGateGain(gain, kDeadzone);
-        if (std::fabs(gain) >= 0.05)
-            bands.push_back({ type, freq, gain, q });
-    };
-
-    add(EqBand::Type::LowShelf,  layout.lowShelfFreq, 0.7071, voice.lowRel,  dry.lowRel,  lowTarget,  false, kMaxBoost);
-    add(EqBand::Type::Peak,      layout.mudPeakFreq,  0.9,    voice.mudRel,  dry.mudRel,  mudTarget,  false, kMaxBoost);
-    add(EqBand::Type::Peak,      4000.0,              0.9,    voice.presRel, dry.presRel, presTarget, true,  kMaxPresBoost);
-    add(EqBand::Type::HighShelf, 8000.0,              0.7071, voice.airRel,  dry.airRel,  airTarget,  true,  kMaxAirBoost);
-
+    // Frequent peaks near a common ceiling suggest prior mastering.
+    // Back off enhancement only. Corrective cuts remain available.
+    const auto& original = drySpectrum.valid ? drySpectrum : voice;
+    const double boostScale = std::clamp((0.04 - original.nearPeakFraction) / 0.03, 0.0, 1.0);
+    addCorrections(bands, layout, profile, dry, strength, f0 > 0.0, boostScale);
     return bands;
 }
 

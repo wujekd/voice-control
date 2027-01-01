@@ -14,19 +14,22 @@ void VoiceChain::prepare(int sampleRate, int numChannels, const ChainParams& par
     eq_.prepare(numChannels);
     eq_.configure(sampleRate, fullEqBands(params_));
 
-    fastComp_.prepare(sampleRate, params_.fastCompThresholdDb, params_.fastCompRatio,
+    fastComp_.prepare(sampleRate, params_.fastDetectorThreshold(), params_.fastCompRatio,
                       params_.fastCompAttackMs, params_.fastCompReleaseMs,
                       params_.fastCompMakeupDb, params_.fastCompKneeDb);
 
-    glueComp_.prepare(sampleRate, params_.glueCompThresholdDb, params_.glueCompRatio,
+    glueComp_.prepare(sampleRate, params_.glueDetectorThreshold(), params_.glueCompRatio,
                       params_.glueCompAttackMs, params_.glueCompReleaseMs,
                       params_.glueCompMakeupDb, params_.glueCompKneeDb);
 
     deEsser_.prepare(sampleRate, numChannels, params_.deEssFreqHz,
-                     params_.deEssThresholdDb, params_.deEssRatio,
+                     params_.essDetectorThreshold(), params_.deEssRatio,
                      params_.deEssAttackMs, params_.deEssReleaseMs,
                      params_.deEssRangeDb);
     deEsser_.setPresenceThreshold(params_.deEssPresenceThresholdDb);
+    deEsser_.setExtraReduction(params_.extraDeEssDb);
+    deEsser_.setAmount(params_.deEssAmount);
+    deEsser_.setDetectorDriveDb(params_.intensityDriveDb);
 
     loudness_.prepare(sampleRate, params_.targetLufs);
 
@@ -39,7 +42,7 @@ void VoiceChain::process(AudioBuffer& buffer) {
     const std::size_t frames = buffer.numFrames();
 
     // 0. Calibrated chain drive.
-    const double preGainDb = params_.inputCalibrationGainDb + params_.intensityDriveDb;
+    const double preGainDb = params_.inputCalibrationGainDb;
     const float preGain = static_cast<float>(std::pow(10.0, preGainDb / 20.0));
     if (preGain != 1.0f) {
         for (int ch = 0; ch < channels; ++ch) {
@@ -73,7 +76,8 @@ void VoiceChain::process(AudioBuffer& buffer) {
 
     // 5. Loudness normalisation (absolute level toward target LUFS).
     if (params_.loudnessEnabled)
-        loudness_.process(buffer);
+        loudness_.process(buffer, params_.loudnessAmount, params_.inputCalibrationGainDb,
+                          params_.intensityMakeupDb);
 
     // 6. Limiter (guard the ceiling after the loudness gain).
     if (params_.limiterEnabled)

@@ -107,6 +107,8 @@ void writeWavFloat32(const std::string& path, const AudioBuffer& buffer) {
     const uint16_t bitsPerSample = 32;
     const uint16_t bytesPerSample = bitsPerSample / 8;
     const std::size_t frames = buffer.numFrames();
+    if (!numChannels || frames > (UINT32_MAX - 36u) / numChannels / bytesPerSample)
+        throw std::runtime_error("Audio exceeds the WAV file size limit.");
     const uint32_t dataLen = static_cast<uint32_t>(frames * numChannels * bytesPerSample);
     const uint16_t blockAlign = numChannels * bytesPerSample;
     const uint32_t byteRate = sampleRate * blockAlign;
@@ -137,6 +139,7 @@ void writeWavFloat32(const std::string& path, const AudioBuffer& buffer) {
             out.write(reinterpret_cast<char*>(b), 4);
         }
     }
+    out.close();
     if (!out) throw std::runtime_error("writeWav: write failed for " + path);
 }
 
@@ -149,6 +152,8 @@ void writeWavPcm16(const std::string& path, const AudioBuffer& buffer) {
     const uint16_t bitsPerSample = 16;
     const uint16_t bytesPerSample = bitsPerSample / 8;
     const std::size_t frames = buffer.numFrames();
+    if (!numChannels || frames > (UINT32_MAX - 36u) / numChannels / bytesPerSample)
+        throw std::runtime_error("Audio exceeds the WAV file size limit.");
     const uint32_t dataLen = static_cast<uint32_t>(frames * numChannels * bytesPerSample);
     const uint16_t blockAlign = numChannels * bytesPerSample;
     const uint32_t byteRate = sampleRate * blockAlign;
@@ -179,6 +184,7 @@ void writeWavPcm16(const std::string& path, const AudioBuffer& buffer) {
             writeU16(out, static_cast<uint16_t>(static_cast<int16_t>(s)));
         }
     }
+    out.close();
     if (!out) throw std::runtime_error("writeWav: write failed for " + path);
 }
 

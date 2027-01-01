@@ -23,6 +23,7 @@ struct ChainParams {
 
     // Tone EQ (tonal character; independent user choice)
     Tone tone = Tone::Natural;
+    double tonePitchHz = 0.0; // whole-file estimate, independent of Auto-EQ
     double toneAmount = 0.0; // -1 = warm, 0 = natural, +1 = crisp
 
     // Auto-EQ (wide corrective curve derived from the source spectrum).
@@ -38,7 +39,10 @@ struct ChainParams {
     double deEssRatio = 5.0;
     double deEssAttackMs = 0.5;
     double deEssReleaseMs = 60.0;
+    double deEssAmount = 1.0; // 0 to 2, unity at the midpoint
     double deEssRangeDb = 8.0;
+    double extraDeEssDb = 0.0;
+    double lowCutScale = 1.0; // scale negative auto-EQ moves below 500 Hz
 
     // Compressor (dynamics)
     bool compEnabled = true;
@@ -49,10 +53,10 @@ struct ChainParams {
     double compMakeupDb = 0.0; // loudness stage handles overall level
     double compKneeDb = 6.0;
 
-    // Fixed-chain calibration and intensity drive. The loaded file is first
-    // trimmed to this working level; intensity then pushes relative to it.
+    // Calibration is the only pre-gain. Intensity offsets dynamics detectors.
     double inputCalibrationGainDb = 0.0;
     double intensityDriveDb = 0.0;
+    double intensityMakeupDb = 0.0; // after dynamics, before output matching
     double targetPreChainLufs = -24.0;
     double minCalibrationGainDb = -18.0;
     double maxCalibrationGainDb = 18.0;
@@ -74,11 +78,14 @@ struct ChainParams {
     double glueCompMakeupDb = 0.0;
     double glueCompKneeDb = 8.0;
 
-    double baseAutoEqStrength = 0.6;
+    double fastDetectorThreshold() const { return fastCompThresholdDb - intensityDriveDb; }
+    double glueDetectorThreshold() const { return glueCompThresholdDb - intensityDriveDb; }
+    double essDetectorThreshold() const { return deEssThresholdDb - intensityDriveDb; }
 
     // Loudness normalisation (absolute level, LUFS)
     bool loudnessEnabled = true;
-    double targetLufs = -16.0;
+    double targetLufs = -18.0;
+    double loudnessAmount = 1.0;
 
     // Limiter (ceiling)
     bool limiterEnabled = true;
@@ -93,8 +100,8 @@ inline std::vector<EqBand> fullEqBands(const ChainParams& p) {
     if (p.autoEqEnabled)
         bands.insert(bands.end(), p.autoEqBands.begin(), p.autoEqBands.end());
     const auto tone = std::fabs(p.toneAmount) > 0.001
-        ? toneAmountBands(p.toneAmount)
-        : tonePresetBands(p.tone);
+        ? toneAmountBands(p.toneAmount, p.tonePitchHz)
+        : tonePresetBands(p.tone, p.tonePitchHz);
     bands.insert(bands.end(), tone.begin(), tone.end());
     return bands;
 }
@@ -138,17 +145,39 @@ inline ChainParams paramsForPreset(Preset p) {
 inline ChainParams fixedVoiceCleanupParams() {
     ChainParams params;
     params.highpassHz = 85.0;
-    params.targetLufs = -16.0;
+    params.fastCompAttackMs = 0.3;
+    params.targetLufs = -18.0;
+    params.loudnessAmount = 0.5;
     params.limiterEnabled = true;
     params.limiterCeilingDb = -1.0;
     params.deEssFreqHz = 5500.0;
-    params.deEssThresholdDb = -30.0;
+    params.deEssThresholdDb = -31.0;
     params.deEssPresenceThresholdDb = -18.0;
     params.deEssRatio = 5.0;
     params.deEssAttackMs = 0.5;
     params.deEssReleaseMs = 60.0;
     params.deEssRangeDb = 8.0;
     return params;
+}
+
+inline ChainParams softSpeechParams() {
+    auto p = fixedVoiceCleanupParams();
+    p.highpassHz = 55.0;
+    p.lowCutScale = 0.45;
+    p.fastCompThresholdDb = -16.5;
+    p.fastCompRatio = 6.0;
+    p.glueCompThresholdDb = -23.0;
+    p.glueCompRatio = 2.0;
+    p.deEssThresholdDb = -34.0;
+    p.extraDeEssDb = 8.0;
+    p.deEssAmount = 0.9;
+    return p;
+}
+
+inline void scaleLowEqCuts(ChainParams& p) {
+    for (auto& band : p.autoEqBands)
+        if (band.freq < 500.0 && band.gainDb < 0.0)
+            band.gainDb *= p.lowCutScale;
 }
 
 inline double computeCalibrationGainDb(double measuredInputLufs, const ChainParams& params) {
@@ -169,10 +198,37 @@ inline double noiseReductionControlToBlend(double amount01) {
     return std::pow(s, 0.74);
 }
 
+// The desktop knob starts at 10%. Measure both ends at the default noise
+// reduction setting so calibration is repeatable across projects and reloads.
+constexpr double kMinimumIntensity = 0.10;
+constexpr double kCalibrationNoiseReduction = 0.75;
+
+inline double intensityFraction(double intensity) {
+    return std::clamp((intensity - kMinimumIntensity) / (1.0 - kMinimumIntensity), 0.0, 1.0);
+}
+
+struct IntensityCompensation {
+    double referenceLufs;
+    double makeupDb;
+};
+
+inline IntensityCompensation intensityCompensation(double intensity, double lowLufs, double highLufs) {
+    if (!std::isfinite(lowLufs) || !std::isfinite(highLufs))
+        return {std::isfinite(lowLufs) ? lowLufs : highLufs, 0.0};
+    const double t = intensityFraction(intensity);
+    const double loss = lowLufs - highLufs;
+    // The compressors engage progressively. Linear interpolation overestimated
+    // midpoint loss by about 0.9 LU on speech. Taper the correction to zero
+    // at both ends and bound its slope so makeup always increases smoothly.
+    const double midpoint = std::clamp(0.20 * loss, 0.0, 0.9);
+    const double change = t * loss - 4.0 * t * (1.0 - t) * midpoint;
+    // Limit correction to the detector drive span, including on anomalous files.
+    return {lowLufs - change, std::clamp(change, 0.0, 14.0 * (1.0 - kMinimumIntensity))};
+}
+
 inline void applyIntensity(ChainParams& params, double intensity01) {
-    const double s = std::clamp(intensity01, 0.0, 1.0);
-    params.intensityDriveDb = intensityToDriveDb(s);
-    params.baseAutoEqStrength = 0.25 + 0.35 * s;
+    params.intensityMakeupDb = 0.0;
+    params.intensityDriveDb = intensityToDriveDb(intensity01);
 }
 
 // Returns true and sets `out` if `name` matches a known preset.

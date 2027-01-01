@@ -15,7 +15,7 @@ class ExportComponent : public juce::Component {
 public:
     ExportComponent(const juce::File& sourceFile, bool sourceHasVideo);
 
-    std::function<void(juce::File output, bool muxVideo)> onExport;
+    std::function<void(juce::File output, bool muxVideo, bool h264)> onExport;
     std::function<void()> onCancel;
 
     void resized() override;

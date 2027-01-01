@@ -10,6 +10,8 @@ struct PitchResult {
     double f0Hz = 0.0;        // median F0 over voiced frames
     double confidence = 0.0;  // voicedFrames / analyzedFrames, 0..1
     int    voicedFrames = 0;
+    double lowerQuartileHz = 0.0;
+    double upperQuartileHz = 0.0;
 };
 
 // Estimates the speaking fundamental from a (preferably denoised) voice buffer.

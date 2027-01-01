@@ -1,6 +1,7 @@
 #include "DenoiseStreamer.h"
 
 #include <algorithm>
+#include <chrono>
 
 namespace vc {
 
@@ -102,12 +103,24 @@ bool DenoiseStreamer::isComplete() const {
     return numHops_ == 0 || remaining_.load(std::memory_order_acquire) == 0;
 }
 
-void DenoiseStreamer::waitUntilComplete() {
+void DenoiseStreamer::waitUntilComplete(const std::function<void(double)>& progress) {
     std::unique_lock<std::mutex> lock(cvMutex_);
-    cv_.wait(lock, [this] {
+    auto finished = [this] {
         return remaining_.load(std::memory_order_acquire) == 0
             || !active_.load(std::memory_order_acquire);
-    });
+    };
+    if (!progress) {
+        cv_.wait(lock, finished);
+        return;
+    }
+    while (!cv_.wait_for(lock, std::chrono::milliseconds(50), finished)) {
+        const int remaining = remaining_.load(std::memory_order_acquire);
+        lock.unlock();
+        progress(1.0 - static_cast<double>(remaining) / numHops_);
+        lock.lock();
+    }
+    lock.unlock();
+    if (isComplete()) progress(1.0);
 }
 
 int DenoiseStreamer::nextHopToFill(int hint) const {

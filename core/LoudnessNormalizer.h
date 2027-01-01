@@ -13,7 +13,10 @@ public:
     void prepare(int sampleRate, double targetLufs);
 
     // Measures the buffer and applies the gain needed to reach the target.
-    void process(AudioBuffer& buffer);
+    void process(AudioBuffer& buffer, double amount = 1.0, double calibrationDb = 0.0,
+                 double intensityMakeupDb = 0.0);
+    static double gainFor(double measured, double target, double amount, double calibrationDb,
+                          double intensityMakeupDb = 0.0);
 
     // Pure measurement (no modification). Returns integrated LUFS, or
     // -INFINITY if the signal is effectively silent / ungated.
@@ -25,7 +28,7 @@ public:
 
 private:
     int sampleRate_ = 48000;
-    double targetLufs_ = -16.0;
+    double targetLufs_ = -18.0;
     double lastInputLufs_ = 0.0;
     double lastAppliedGainDb_ = 0.0;
 };

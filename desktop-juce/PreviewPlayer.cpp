@@ -14,6 +14,7 @@ void PreviewPlayer::setDrySource(const juce::AudioBuffer<float>* before, double 
     before_ = before;
     sourceRate_ = sourceRate > 0.0 ? sourceRate : 48000.0;
     readPos_ = 0.0;
+    lastStart_ = -1.0;
 }
 
 void PreviewPlayer::setDenoisedSource(const vc::AudioBuffer* denoised) {
@@ -62,16 +63,20 @@ void PreviewPlayer::clearSources() {
     ducker_.reset();
     musicDuckReductionDb_.store(0.0f, std::memory_order_relaxed);
     readPos_ = 0.0;
+    lastStart_ = -1.0;
     rmsLin_ = 0.0;
     peakLin_ = 0.0;
     rmsLevelDb_.store(-90.0f, std::memory_order_relaxed);
     peakLevelDb_.store(-90.0f, std::memory_order_relaxed);
 }
 
-void PreviewPlayer::start() {
+void PreviewPlayer::start(StartFrom from) {
     const juce::ScopedLock sl(lock_);
-    if (before_ != nullptr && readPos_ >= before_->getNumSamples())
+    if (from == StartFrom::LastStart && lastStart_ >= 0.0)
+        readPos_ = lastStart_;
+    if (before_ != nullptr && readPos_ >= before_->getNumSamples() - 1)
         readPos_ = 0.0; // restart if we were at the end
+    lastStart_ = readPos_;
     playing_.store(true);
 }
 

@@ -77,7 +77,7 @@ Two things to hold onto from the start:
 flowchart LR
     SRC["Source file<br/>video or audio"] -->|"FFmpeg decode"| ORIG["original buffer<br/>48 kHz"]
     ORIG --> ANA["Analyse:<br/>LUFS, peak,<br/>dry spectrum, F0,<br/>waveform peaks"]
-    ORIG --> DENO["Background denoise<br/>DeepFilterNet3"]
+    ORIG --> DENO["Load-time denoise<br/>DeepFilterNet3"]
     ANA --> EQ0["auto-EQ from<br/>dry spectrum + F0"]
     DENO --> PROF["denoised voice<br/>profile + F0"]
     PROF --> EQ1["noise-aware<br/>auto-EQ"]
@@ -101,7 +101,7 @@ result = VoiceChain( blend(original, denoised, amount) ) + music
 |---|---|---|---|
 | Decode | `loadMedia` → FFmpeg | slow | always to 48 kHz WAV via temp file |
 | Analyse | `loadMedia` | medium | LUFS, peak, dry spectrum, F0, peaks; cached |
-| Denoise | `DenoiseStreamer` | background | faster-than-real-time, playhead-first |
+| Denoise | `DenoiseStreamer` | load time | completes before playback or uses cached audio |
 | Profile swap | `refreshVoiceProfileFromDenoised` | medium | re-measures spectrum from denoised |
 | Render | `process` / `LiveVoiceChain` | fast | blend → chain → music |
 | Export | `exportTo` | slow | waits for full denoise, then FFmpeg |
@@ -112,7 +112,7 @@ result = VoiceChain( blend(original, denoised, amount) ) + music
 
 ```mermaid
 flowchart LR
-    IN["blended input"] --> PG["0 · pre-gain<br/>calib + intensity"]
+    IN["blended input"] --> PG["0 · pre-gain<br/>input calibration"]
     PG --> HP["1 · high-pass<br/>rumble"]
     HP --> EQ["2 · EQ<br/>auto-EQ + tone"]
     EQ --> FC["3 · fast comp<br/>peak control"]
@@ -129,8 +129,8 @@ flowchart LR
 ```
 
 Defined in [`core/VoiceChain.cpp`](../core/VoiceChain.cpp). Fixed stage order,
-processed in place. **EQ is the only content-adaptive stage** (green); every
-other stage uses fixed numeric parameters chosen by preset + intensity. Each
+processed in place. The green stage uses the recorded spectrum and pitch.
+Input calibration and loudness compensation also use whole-file measurements. Each
 stage reads its own fields from one `ChainParams` struct
 ([`core/Presets.h`](../core/Presets.h)) — adding a stage means adding fields, not
 changing the chain interface.
@@ -143,12 +143,12 @@ music is mixed in *after* (offline) or summed live (preview).
 
 | # | Stage | Class | Key behavior |
 |---|---|---|---|
-| 0 | pre-gain | inline | `inputCalibrationGainDb + intensityDriveDb`, linear |
+| 0 | pre-gain | inline | `inputCalibrationGainDb`, linear |
 | 1 | high-pass | `Biquad` | per channel, `highpassHz` (70–110), Q 0.707 |
 | 2 | EQ | `EqSection` | auto-EQ bands + tone bands (§4) |
-| 3 | fast comp | `Compressor` | ratio 10, ~1.5 ms attack, soft knee — catches peaks |
+| 3 | fast comp | `Compressor` | desktop ratio 10, 0.3 ms attack, soft knee — catches peaks |
 | 4 | glue comp | `Compressor` | ratio 2.5, 20 ms attack — density/glue |
-| 5 | de-esser | `DeEsser` | band-split ~6.2 kHz + presence gate |
+| 5 | de-esser | `DeEsser` | 5.5 kHz split, Extra S and 3.45 kHz burst control |
 | 6 | loudness | `LoudnessNormalizer` | BS.1770 integrated LUFS → target |
 | 7 | limiter | `Limiter` | look-ahead, ceiling −1 dBFS |
 
@@ -156,16 +156,18 @@ music is mixed in *after* (offline) or summed live (preview).
 across channels, static soft-knee curve → dB gain reduction, branch on
 attack/release coefficient, smoothed envelope. Two instances in series.
 
-**De-esser** ([`DeEsser.cpp`](../core/DeEsser.cpp)): splits each sample into
-low/high around the crossover; the **high band only** is ducked, and only when
-*both* the high-band level exceeds threshold *and* the high-to-full presence
-ratio exceeds `presenceThresholdDb` — so steady bright tone doesn't trigger it,
-only true sibilance. `excessDb = min(highLevel − T, presence − presenceThresh)`.
+The **De-ess knob** ranges from 0% to 200% and defaults to 100%. It controls all three stages in [DeEsser.cpp](../core/DeEsser.cpp).
+The split band responds to high-frequency level and its share of the whole signal.
+Extra S handles sustained sibilance. A bell centred at 3.45 kHz reduces sharp
+consonants by up to 5 dB at 100% or 10 dB at 200% when upper-mid energy dominates and rises quickly above
+its 35 ms baseline. This stage releases in 18 ms.
 
-**Loudness** ([`LoudnessNormalizer.cpp`](../core/LoudnessNormalizer.cpp)):
-K-weighting + 400 ms blocks / 100 ms hop, absolute gate −70 LUFS, relative gate
-−10 LU, then a single corrective gain `target − measured` (clamped ±30 dB). This
-is a real two-pass measurement in the offline chain.
+The **Output knob** defaults to 50% and interpolates in dB. At 0% the output gain cancels input
+calibration while retaining Intensity makeup. At 100% the desktop app targets −18 LUFS
+before limiting. [LoudnessNormalizer.cpp](../core/LoudnessNormalizer.cpp) uses
+K-weighting, 400 ms blocks with a 100 ms hop, a −70 LUFS absolute gate and a
+−10 LU relative gate. Export measures the processed voice and caps the correction
+at ±30 dB. Preview estimates the reference from cached measurements.
 
 **Limiter** ([`Limiter.cpp`](../core/Limiter.cpp)): computes desired per-sample
 gain to hold the linked peak under the ceiling, then a forward pass (release rate
@@ -175,143 +177,72 @@ limit) and backward pass (attack rate limit) so gain dips *ahead* of a peak.
 
 ## 4. The EQ decision engine (the heart of "how decisions are made")
 
-EQ is the one stage driven by measurement. Everything here is in
-[`core/Eq.cpp`](../core/Eq.cpp).
+[Eq.cpp](../core/Eq.cpp) calculates a fixed corrective curve for each source.
 
 ### 4.1 What gets measured
 
-```mermaid
-flowchart TB
-    SPEC["SpectrumResult<br/>Welch avg, 4096-pt FFT"] --> ANCHOR["anchor = bandDb 300–3000 Hz<br/>= speech core"]
-    ANCHOR --> B1["low  = bandDb 60–200  − anchor"]
-    ANCHOR --> B2["mud  = bandDb 200–450 − anchor"]
-    ANCHOR --> B3["pres = bandDb 3k–6k   − anchor"]
-    ANCHOR --> B4["air  = bandDb 8k–14k  − anchor"]
-```
+The whole-file spectrum uses overlapping 4096-sample Hann windows. Each band is
+measured as average power per bin relative to the speech core. Narrow bands
+containing a vocal harmonic can naturally sit well above that broad average.
+The pitch estimate F0 is clamped to 80–300 Hz for the layout.
 
-Four band balances are measured *relative to the speech core* (300–3000 Hz). Each
-is compared against a fixed **target balance** for clean speech:
-
-| Band | Region | Target (dB rel. anchor) | EQ shape |
-|---|---|---|---|
-| low | 60–200 | −2 | low shelf @ 200 |
-| mud | 200–450 | −1 | peak @ 320, Q 0.9 |
-| presence | 3000–6000 | −3 | peak @ 4000, Q 0.9 |
-| air | 8000–14000 | −10 | high shelf @ 8000 |
-
-**Pitch-adaptive low end.** The regions and frequencies above are the *fallback*
-layout. When the voice fundamental **F0** is known (see §4.7), the low and mud
-bands track the speaker's pitch instead of assuming a fixed (male) range — both
-the **measurement windows** and the **band placement** are derived from F0 by
-`layoutFor(f0)` in [`core/Eq.cpp`](../core/Eq.cpp):
-
-| Band | Measurement window | Placement |
+| Band | Known pitch | Fallback |
 |---|---|---|
-| low | 0.6–1.4 × F0 (fundamental) | low shelf @ F0 (clamped 80–300 Hz) |
-| mud | 1.8–3.5 × F0 (2nd–3rd harmonic) | peak @ 2.5 × F0 (clamped 250–900 Hz) |
-| anchor | max(300, 1.5 × F0) – 3500 | — |
+| Speech core | max(300, 1.5 × F0) to 3500 Hz | 300–3000 Hz |
+| Body | 0.6–1.4 × F0 | 60–200 Hz |
+| Low mids | 1.8–3.5 × F0 | 200–450 Hz |
+| Warmth | 160–315 Hz | same |
+| Clarity | 2500–5000 Hz | same |
+| Articulation | 1250–2500 Hz | same |
+| Presence | 3000–6000 Hz | same |
+| Treble | 5000–10000 Hz | same |
+| Air | 8000–14000 Hz | same |
 
-Presence and air stay fixed. `f0 = 0` reproduces the legacy fixed layout exactly,
-so non-speech material and detection failures never regress. This is what keeps a
-higher-pitched (e.g. female) voice's fundamental out of the mud peak and prevents
-the empty sub-fundamental region from being boosted.
+### 4.2 Low and low-mid decisions
 
-### 4.2 Per-band decision — single-spectrum path
+Body between +10 and +15 dB relative to the speech core needs no change.
+Excess body receives up to 5 dB of shelf attenuation. Thin voices can receive
+a bell boost up to 3 dB at F0 when pitch is known and both profiles contain
+usable bass. The boost tapers off as F0 moves from 160 to 250 Hz to avoid
+boosting the low mids. The manual high-pass remains active.
 
-`computeAutoEqBands` (used before denoise completes, dry spectrum only):
+The low-mid bell cuts up to 5 dB when low mids exceed both the core by 7 dB
+and articulation by 14.5 dB. It centres on 2.5 × F0 (250–900 Hz), or 320 Hz
+without pitch. When reduced clarity coincides with excessive warmth, a bell at
+310 Hz can remove up to 2.4 dB. Only the stronger low-mid correction is used.
 
-```mermaid
-flowchart TB
-    START["per band"] --> G["gain = (target − measured) · strength"]
-    G --> EMPTY{"measured < −18 dB<br/>near-empty band?"}
-    EMPTY -->|"yes"| NOBOOST["clamp gain ≤ 0<br/>never boost hiss"]
-    EMPTY -->|"no"| CLAMP
-    NOBOOST --> CLAMP["clamp to [−6, +4] dB"]
-    CLAMP --> DEAD{"abs gain ≥ 1 dB<br/>deadzone?"}
-    DEAD -->|"yes"| EMIT["emit band"]
-    DEAD -->|"no"| DROP["drop"]
-```
+### 4.3 Noise-aware EQ and peak history
 
-Cuts up to 6 dB (controlling excess is safe), boosts limited to 4 dB
-(conservative), deadzone 1 dB, wide shelves/bells only — no surgical notches.
+Both the dry and denoised profiles must support a boost. The single-spectrum
+path uses the same rules with one profile. On recordings of at least ten
+seconds, the analysis also counts 100 ms blocks peaking within 1 dB of the
+original file maximum. A recurring ceiling can indicate prior limiting. From
+1% to 4% of blocks, automatic boosts and the associated 310 Hz cut fade to zero.
+Other corrective cuts and manual Tone remain available. This heuristic can
+also respond to unusually steady material.
 
-### 4.3 Per-band decision — noise-aware path
+### 4.4 Clarity and treble
 
-When both the dry spectrum and the denoised voice profile exist
-(`computeNoiseAwareAutoEqBands`), **intent comes from the denoised voice** (so
-rumble/noise doesn't bias the target) but **boost magnitude is constrained by the
-dry spectrum**, because the user may lower Noise Reduction and re-expose
-background.
-
-```mermaid
-flowchart TB
-    START["per band"] --> G["gain = (target − voiceRel) · strength"]
-    G --> EMPTY{"voiceRel < −18 dB?"}
-    EMPTY -->|"yes"| CAP["gain ≤ 0"]
-    EMPTY -->|"no"| RISKY
-    CAP --> RISKY{"gain > 0 AND<br/>risky boost?<br/>presence/air"}
-    RISKY -->|"yes"| SCALE["gain ·= backgroundBoostScale"]
-    RISKY -->|"no"| LOWGUARD
-    SCALE --> LOWGUARD{"gain > 0 AND shelf AND<br/>dryRel ≥ target?<br/>rumble/bright guard"}
-    LOWGUARD -->|"yes"| ZERO["gain = 0"]
-    LOWGUARD -->|"no"| CLAMP
-    ZERO --> CLAMP["clamp [−6,+4], deadzone 1 dB"]
-    CLAMP --> EMIT["emit / drop"]
-```
-
-`backgroundBoostScale` (applied to presence @4k and air @8k boosts):
-
-```mermaid
-flowchart TB
-    S["scale = 1.0"] --> A{"dryRel ≥ target − 0.5?<br/>dry already bright here"}
-    A -->|"yes"| A1["scale ·= 0.25"]
-    A -->|"no"| B
-    A1 --> B{"removed = dryRel − voiceRel<br/>removed > 2 dB?"}
-    B -->|"yes"| B1["scale ·= clamp(1 − (removed−2)/8, 0, 1)<br/>→ toward 0 as more was removed"]
-    B -->|"no"| OUT["return scale"]
-    B1 --> OUT
-```
-
-Band wiring (`riskyBoost` flag in the last column):
-
-| Band | freq | type | risky boost? |
-|---|---|---|---|
-| low | 200 | low shelf | no (shelf rumble guard instead) |
-| mud | 320 | peak | no |
-| presence | 4000 | peak | **yes** |
-| air | 8000 | high shelf | **yes** |
-
-### 4.4 Worked example — the harsh-high-frequency failure this prevents
-
-A speaker with little natural high-frequency content, recorded with audible HF
-background (hiss, AC, harsh phone playback). Denoise strips the background, so the
-**denoised voice profile looks dull** up top. A naive curve from that profile
-alone adds a presence/air boost to "restore" brightness. Then the user lowers
-Noise Reduction (e.g. to 40–50 % to keep the voice natural) — the dry background,
-which also lived in those high bands, blends back in, now amplified. Harsh.
-
-The noise-aware path stops this: intent still says "this band is low," but
-`backgroundBoostScale` checks the dry profile first. Dry already bright there →
-boost scaled to 25 %; denoise removed a lot there → scaled toward zero. The boost
-survives only when the brightness is genuinely missing from *both* voice and
-background. The symmetric low-shelf guard does the same downward: a thin denoised
-voice won't trigger a low boost if the dry low end is already heavy (rumble).
-
-Locked in by [`tests/DspBehaviorTests.cpp`](../tests/DspBehaviorTests.cpp): the
-same dull denoised voice gets a presence boost > 1 dB with a *clean* dry signal,
-but < 1 dB with a *harsh* dry signal.
+A broad 2.8 kHz bell adds up to 3 dB when clarity falls below −11 dB and
+presence below −12 dB relative to the speech core. The lift tapers out if
+the profiles disagree by 6 dB or the clarity band is essentially empty.
+Strong presence can instead trigger a 4 kHz cut. Excess treble or air can
+trigger a shelf cut at 5.5 or 8 kHz. Automatic shelf boosts are disabled.
 
 ### 4.5 Tone (independent user character)
 
-`toneAmountBands(amount)` layers a manual character on top of auto-EQ
-(−1 warm … +1 crisp): warm = low-shelf body boost + high-shelf soften; crisp =
-mud trim + air boost. `fullEqBands()` concatenates auto-EQ then tone.
+`fullEqBands()` appends Tone after Auto-EQ. Warm boosts body and softens
+the top end. Crisp trims bass and adds air. Neutral adds no bands.
+`toneAmountBands(amount, pitchHz)` places the low shelf at 1.2 times the
+recording’s median voiced pitch, capped at 360 Hz. Warm uses a 180 Hz floor
+and Crisp uses 220 Hz. Unreliable estimates use those floors. See the
+[Tone evaluation](../research/tone/README.md) for measurements and thresholds.
 
 ### 4.6 Strength
 
-`strength` (0..1) scales the whole corrective curve, set from Intensity via
-`applyIntensity`: `baseAutoEqStrength = 0.25 + 0.35 · intensity`. Default
-load-time strength is 0.6.
+The desktop app stores the corrective bands at strength 0.6 when it analyses
+the voice. Tone and the manual low-frequency controls adjust this fixed curve.
+Intensity changes the dynamics detectors and output makeup while leaving EQ fixed.
 
 ### 4.7 Voice fundamental (F0) detection
 
@@ -319,13 +250,14 @@ load-time strength is 0.6.
 estimates the speaking pitch that drives the pitch-adaptive layout in §4.1. It
 runs **YIN** per frame (difference function → cumulative mean normalized
 difference → absolute threshold → parabolic interpolation) and takes the
-**median F0 over voiced frames**. The CMND step plus the median make it resistant
+**median F0 over voiced frames**. Frames more than 35 dB below the recording
+RMS are excluded so quiet periodic residue in pauses cannot set the pitch. The CMND step plus the median make it resistant
 to the octave jumps that fool raw autocorrelation/FFT-peak detection.
 
 `ProcessingEngine` estimates F0 from the **dry** signal at load as a stop-gap,
 then re-estimates from the **denoised (speech-only)** buffer once the background
 pass finishes — mirroring how the auto-EQ source spectrum is upgraded. The result
-is cached (`voiceFundamentalHz`, analysis cache v3). Low-confidence files (music,
+is cached (`voiceFundamentalHz`, analysis cache v7). Low-confidence files (music,
 noise) yield `valid = false`, leaving F0 at 0 and the auto-EQ on its fixed
 fallback layout.
 
@@ -341,7 +273,6 @@ flowchart TB
         HOPS --> DFN["Denoiser → DeepFilterNet3"]
         DFN --> DBUF["denoised buffer<br/>+ per-hop valid flags"]
     end
-    PH["playhead frame"] -.prioritise.-> HOPS
     DBUF --> BLEND
     SRC --> BLEND{{"blend per sample:<br/>(1−wet)·dry + wet·den"}}
     SLIDER["NR control 0–100%"] --> MAP["noiseReductionControlToBlend<br/>wet = pow(s, 0.74)"] --> BLEND
@@ -351,11 +282,10 @@ flowchart TB
 - The control percentage is bent through `noiseReductionControlToBlend(s) =
   s^0.74` so the dial reaches the useful range earlier; endpoints preserved.
 - **This amount is currently 100 % user-chosen** — nothing measures the signal to
-  set it. That's the gap the planned auto-dial fills (§8).
-- The streamer ([`DenoiseStreamer.cpp`](../core/DenoiseStreamer.cpp)) prioritises
-  the playhead region, backfills the rest, compensates the model's 3-hop
-  look-ahead so denoised stays sample-aligned with dry (no comb filtering on
-  partial blends), and primes ~20 discarded warmup hops after a seek.
+  set it. That's the gap the planned auto-dial fills (§10).
+- [`DenoiseStreamer.cpp`](../core/DenoiseStreamer.cpp) compensates for the
+  model’s three-hop lookahead to keep the two signals aligned. The desktop
+  loader waits for the full recording before enabling playback.
 - DeepFilterNet3 runs at 48 kHz mono, 480-sample hops, near-unlimited attenuation
   (`attenLimDb = 100`).
 
@@ -387,10 +317,9 @@ flowchart TB
     TONE["Tone slider"] --> P_TONE["toneAmount"]
     INT["Intensity %"] --> AI["applyIntensity"]
     AI --> P_DRIVE["intensityDriveDb = −6 + 14·s"]
-    AI --> P_STR["baseAutoEqStrength = 0.25 + 0.35·s"]
+    ANALYSIS["Voice analysis at strength 0.6"] --> AEQ["Stored corrective bands"]
     LUFS["inputLufs at load"] --> CAL["computeCalibrationGainDb"]
     CAL --> P_CAL["inputCalibrationGainDb<br/>= clamp(−24 − inputLufs, −18, +18)"]
-    P_STR --> AEQ["engine.autoEqBands strength"]
     AEQ --> P_BANDS["autoEqBands"]
     BASE["fixedVoiceCleanupParams"] --> OUT["ChainParams"]
     P_NR --> OUT
@@ -408,10 +337,17 @@ starts from `fixedVoiceCleanupParams()` and overlays the live control values.
 - **Calibration**: the file is trimmed toward `targetPreChainLufs = −24 LUFS`
   (clamped ±18 dB) so the fixed-threshold compressors behave consistently
   regardless of how hot the source was.
-- **Intensity** adds drive (−6…+8 dB) *and* raises auto-EQ strength.
-- **Auto-EQ bands** are recomputed at the current strength and injected; the
-  engine picks the noise-aware vs single-spectrum function based on
-  `voiceProfileUsesDenoised_`.
+- **Intensity** shifts the compressor and split-band de-esser thresholds and
+  scales the Extra S power detector. The detector drive is −6 + 14 × s dB
+  for a normalized intensity s. Audio pre-gain remains fixed. The two calibration
+  renders use 10% and 100% Intensity at the default noise reduction blend. Their
+  loudness difference provides interpolated makeup after dynamics. Output Matching
+  blends that compensated level toward −18 LUFS before limiting. The timeline
+  interpolates gain-compensated peaks and RMS between the two measurements.
+  RMS shapes the turquoise gradient, which brightens as Intensity rises.
+  Bypass uses the original recording’s peaks and RMS in grey.
+- **Auto-EQ** uses the stored voice profile. A denoised profile enables the
+  noise-aware analysis.
 - Presets (`Light/Balanced/Strong`) preset highpass, comp threshold/ratio,
   target LUFS, and de-esser aggressiveness.
 
@@ -422,10 +358,10 @@ starts from `fixedVoiceCleanupParams()` and overlays the live control values.
 ```mermaid
 flowchart LR
     subgraph OFF["VoiceChain (offline / export)"]
-        O1["block = whole file"] --> O2["Limiter:<br/>2-pass look-ahead"] --> O3["Loudness:<br/>true BS.1770 two-pass"]
+        O1["block = whole file"] --> O2["Loudness:<br/>BS.1770 two-pass"] --> O3["Limiter:<br/>2-pass look-ahead"]
     end
     subgraph LIVE["LiveVoiceChain (preview)"]
-        L1["block-by-block,<br/>allocation-free"] --> L2["LiveLimiter:<br/>causal look-ahead latency"] --> L3["Loudness:<br/>single cached gain"]
+        L1["block-by-block,<br/>allocation-free"] --> L2["Loudness:<br/>single cached gain"] --> L3["LiveLimiter:<br/>causal look-ahead latency"]
     end
 ```
 
@@ -435,15 +371,14 @@ Same stage order, deliberate differences
 | Aspect | Offline `VoiceChain` | Live `LiveVoiceChain` |
 |---|---|---|
 | Granularity | whole buffer | per audio block, no allocation |
-| Loudness | exact two-pass measure → gain | single gain from cached input LUFS + target |
+| Loudness | exact two-pass measure → gain | gain from cached calibration endpoints and target |
 | Limiter | offline two-pass | causal `LiveLimiter` (adds latency) |
 | Params | passed to `prepare` | pushed lock-light from message thread |
 | Used by | `process()`, `exportTo()` | `PreviewPlayer` audio callback |
 
-The live loudness uses `measureChainLoudness()` (an offline pass on a copy) to
-estimate the level arriving at the loudness stage, so the cached live gain still
-hits the target despite compression. Export always uses the offline chain for an
-exact render.
+Preview estimates loudness from two `measureChainLoudness()` passes at load.
+Export measures the current processed signal before applying gain. Both paths
+apply the limiter after the loudness stage.
 
 ---
 
@@ -498,7 +433,7 @@ mtime, or schema change.
 
 **Denoised-audio cache.** The neural denoise is the heaviest per-load cost, so
 the completed denoised buffer is also persisted — as a sibling 16-bit WAV
-(`<hash>.denoised.wav`) written by `persistDenoisedAudioIfReady()` once the
+(`<hash>.dfn-cli-defaults-v1.denoised.wav`) written by `persistDenoisedAudioIfReady()` once the
 background pass finishes. On reload, when the metadata cache validates the file
 identity, the WAV is read straight into the `DenoiseStreamer` via
 `loadPrecomputed()` (all hops marked valid, no model run). A geometry mismatch or

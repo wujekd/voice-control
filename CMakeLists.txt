@@ -9,7 +9,7 @@ if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
 endif()
 
 # C / Objective-C(++) are needed by JUCE on macOS (.c and .mm sources).
-project(voice_control VERSION 0.1.0 LANGUAGES C CXX OBJC OBJCXX)
+project(voice_control VERSION 0.1.1 LANGUAGES C CXX OBJC OBJCXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -43,8 +43,7 @@ target_include_directories(vc_video PUBLIC video)
 # The deep_filter crate's `capi` feature emits a C static lib (libdeepfilter.a)
 # plus a generated header. We build it once with `cargo cbuild` and link it into
 # the real-time denoiser (vc_denoise). Requires a Rust toolchain + cargo-c.
-# NOTE: a clean checkout may need `cargo update -p time` once in the submodule
-# (old `time` 0.3.28 doesn't compile on recent rustc); see README.
+
 find_program(CARGO_EXECUTABLE cargo REQUIRED
     HINTS /opt/homebrew/bin /usr/local/bin $ENV{HOME}/.cargo/bin)
 
@@ -61,15 +60,16 @@ endif()
 
 set(DF_DIR "${CMAKE_SOURCE_DIR}/third_party/DeepFilterNet")
 set(DF_MANIFEST "${DF_DIR}/libDF/Cargo.toml")
-set(DF_OUT "${DF_DIR}/target/${DF_RUST_TARGET}/release")
+set(DF_OUT "${CMAKE_BINARY_DIR}/rust-target/${DF_RUST_TARGET}/release")
 set(DF_STATIC "${DF_OUT}/libdeepfilter.a")
 set(DF_INCLUDE "${DF_OUT}/include/deep_filter")
 
 add_custom_command(
     OUTPUT ${DF_STATIC}
-    COMMAND ${CMAKE_COMMAND} -E env "PATH=${CARGO_BIN_DIR}:$ENV{PATH}"
-            ${CARGO_EXECUTABLE} cbuild --release --no-default-features
+    COMMAND ${CMAKE_COMMAND} -E env "PATH=$ENV{PATH}:${CARGO_BIN_DIR}" "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}" "CARGO_TARGET_DIR=${CMAKE_BINARY_DIR}/rust-target"
+            ${CARGO_EXECUTABLE} cbuild --locked --release --no-default-features
             --features capi --manifest-path ${DF_MANIFEST}
+    DEPENDS ${DF_MANIFEST} ${DF_DIR}/Cargo.lock ${DF_DIR}/libDF/src/capi.rs
     WORKING_DIRECTORY ${DF_DIR}
     COMMENT "Building native DeepFilterNet (libdeepfilter.a)"
     VERBATIM)
@@ -90,6 +90,8 @@ target_link_libraries(voice-control PRIVATE vc_core vc_video)
 
 add_executable(vc-dsp-tests tests/DspBehaviorTests.cpp)
 target_link_libraries(vc-dsp-tests PRIVATE vc_core)
+enable_testing()
+add_test(NAME dsp COMMAND vc-dsp-tests)
 
 # Dev-only: measure the native denoiser's net delay (sets DenoiseStreamer::delayHops_).
 add_executable(denoise-calib tests/DenoiseCalib.cpp)
@@ -101,7 +103,7 @@ if(VC_BUILD_APP)
     add_subdirectory(third_party/JUCE)
 
     juce_add_gui_app(voice-control-app
-        VERSION 0.1.0
+        VERSION ${PROJECT_VERSION}
         PRODUCT_NAME "Voice Control"
         COMPANY_NAME "VoiceControl")
 
@@ -129,7 +131,7 @@ if(VC_BUILD_APP)
         JUCE_WEB_BROWSER=0
         JUCE_USE_CURL=0
         JUCE_APPLICATION_NAME_STRING="Voice Control"
-        JUCE_APPLICATION_VERSION_STRING="0.1.0")
+        JUCE_APPLICATION_VERSION_STRING="${PROJECT_VERSION}")
 
     target_link_libraries(voice-control-app PRIVATE
         vc_core
@@ -141,32 +143,33 @@ if(VC_BUILD_APP)
         juce::juce_recommended_config_flags
         juce::juce_recommended_warning_flags)
 
-    find_program(FFMPEG_EXECUTABLE ffmpeg
-        HINTS /opt/homebrew/bin /usr/local/bin)
-
-    if(FFMPEG_EXECUTABLE)
-        add_custom_command(TARGET voice-control-app POST_BUILD
-            COMMAND /bin/bash
-                "${CMAKE_SOURCE_DIR}/scripts/bundle_ffmpeg_macos.sh"
-                "${FFMPEG_EXECUTABLE}"
-                "$<TARGET_FILE_DIR:voice-control-app>/../Resources"
-            COMMENT "Bundling FFmpeg and dependent libraries into Voice Control.app")
-    else()
-        message(WARNING "ffmpeg was not found; Voice Control.app will rely on ffmpeg from PATH.")
+    set(MEDIA_DIR "${CMAKE_SOURCE_DIR}/build/media")
+    set(DEEPFILTER_MODEL "${DF_DIR}/models/DeepFilterNet3_onnx.tar.gz")
+    set_property(TARGET voice-control-app APPEND PROPERTY LINK_DEPENDS
+        "${CMAKE_SOURCE_DIR}/scripts/bundle_ffmpeg_macos.sh" "${DEEPFILTER_MODEL}")
+    if(EXISTS "${MEDIA_DIR}/ffmpeg")
+        set_property(TARGET voice-control-app APPEND PROPERTY LINK_DEPENDS "${MEDIA_DIR}/ffmpeg")
     endif()
+    add_custom_command(TARGET voice-control-app POST_BUILD
+        COMMAND /bin/bash "${CMAKE_SOURCE_DIR}/scripts/bundle_ffmpeg_macos.sh"
+            "${MEDIA_DIR}" "$<TARGET_FILE_DIR:voice-control-app>/../Resources"
+        VERBATIM)
+endif()
 
-    set(DEEPFILTER_MODEL
-        "${CMAKE_SOURCE_DIR}/third_party/DeepFilterNet/models/DeepFilterNet3_onnx.tar.gz")
+add_executable(vc-export-tests tests/ExportTests.cpp)
+target_link_libraries(vc-export-tests PRIVATE vc_video)
+add_test(NAME export-safety COMMAND vc-export-tests)
+if(VC_BUILD_APP)
+    set(BUNDLED_FFMPEG "$<TARGET_FILE_DIR:voice-control-app>/../Resources/ffmpeg")
+    # A one-second synthetic VP8/Opus clip exercises both stream copy and transcoding.
+    add_test(NAME media-roundtrip COMMAND vc-export-tests "${BUNDLED_FFMPEG}"
+        "${CMAKE_SOURCE_DIR}/tests/fixture.webm")
+endif()
 
-    if(EXISTS "${DEEPFILTER_MODEL}")
-        add_custom_command(TARGET voice-control-app POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E make_directory
-                "$<TARGET_FILE_DIR:voice-control-app>/../Resources/models"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${DEEPFILTER_MODEL}"
-                "$<TARGET_FILE_DIR:voice-control-app>/../Resources/models/DeepFilterNet3_onnx.tar.gz"
-            COMMENT "Bundling DeepFilterNet model into Voice Control.app")
-    else()
-        message(WARNING "DeepFilterNet model was not found; denoising will fall back to source-tree lookup.")
-    endif()
+if(VC_BUILD_APP)
+    add_executable(vc-denoise-smoke tests/DenoiseSmoke.cpp)
+    target_link_libraries(vc-denoise-smoke PRIVATE vc_denoise)
+    add_test(NAME bundled-denoise COMMAND vc-denoise-smoke
+        "$<TARGET_FILE_DIR:voice-control-app>/../Resources/models/DeepFilterNet3_onnx.tar.gz")
+    set_tests_properties(bundled-denoise PROPERTIES TIMEOUT 30)
 endif()

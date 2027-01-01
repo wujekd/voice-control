@@ -34,7 +34,7 @@ double estimateFrameF0(const std::vector<double>& x, double sampleRate,
 
     // Difference function d(tau).
     std::vector<double> d(static_cast<std::size_t>(tauMax) + 1, 0.0);
-    for (int tau = tauMin; tau <= tauMax; ++tau) {
+    for (int tau = 1; tau <= tauMax; ++tau) {
         double sum = 0.0;
         for (int i = 0; i < W; ++i) {
             const double diff = x[static_cast<std::size_t>(i)]
@@ -44,13 +44,14 @@ double estimateFrameF0(const std::vector<double>& x, double sampleRate,
         d[static_cast<std::size_t>(tau)] = sum;
     }
 
-    // Cumulative mean normalized difference d'(tau).
+    // Normalize over all shorter lags, including those outside the pitch search. Those
+    // short lags prevent spurious dips just inside the upper frequency limit.
     std::vector<double> dp(static_cast<std::size_t>(tauMax) + 1, 1.0);
     double running = 0.0;
-    for (int tau = tauMin; tau <= tauMax; ++tau) {
+    for (int tau = 1; tau <= tauMax; ++tau) {
         running += d[static_cast<std::size_t>(tau)];
         dp[static_cast<std::size_t>(tau)] = running > 0.0
-            ? d[static_cast<std::size_t>(tau)] * static_cast<double>(tau - tauMin + 1) / running
+            ? d[static_cast<std::size_t>(tau)] * static_cast<double>(tau) / running
             : 1.0;
     }
 
@@ -117,12 +118,25 @@ PitchResult PitchDetector::detectFundamental(const AudioBuffer& buffer,
     const std::size_t totalFrames = (frames - window) / hop + 1;
     const std::size_t stride = std::max<std::size_t>(1, totalFrames / kMaxAnalyzedFrames);
 
+    // Suppressed pauses can contain highly periodic denoiser residue. Ignore
+    // windows 35 dB below the recording RMS before estimating vocal pitch.
+    double meanSquare = 0.0;
+    for (std::size_t i = 0; i < frames; ++i) {
+        double mono = 0.0;
+        for (const auto& channel : buffer.channels) mono += channel[i];
+        mono /= buffer.numChannels();
+        meanSquare += mono * mono;
+    }
+    const double energyFloor = meanSquare / frames * window * 0.00031623;
     std::vector<double> f0s;
     std::vector<double> frame;
     int analyzed = 0;
     for (std::size_t i = 0; i < totalFrames; i += stride) {
         const std::size_t start = i * hop;
         fillMonoFrame(buffer, start, window, frame);
+        double energy = 0.0;
+        for (double sample : frame) energy += sample * sample;
+        if (energy <= energyFloor) continue;
         ++analyzed;
 
         const double f0 = estimateFrameF0(frame, sampleRate, tauMin, tauMax);
@@ -146,6 +160,8 @@ PitchResult PitchDetector::detectFundamental(const AudioBuffer& buffer,
     result.f0Hz = (f0s.size() % 2 == 0)
         ? 0.5 * (f0s[mid - 1] + f0s[mid])
         : f0s[mid];
+    result.lowerQuartileHz = f0s[f0s.size() / 4];
+    result.upperQuartileHz = f0s[3 * f0s.size() / 4];
     result.valid = true;
     return result;
 }

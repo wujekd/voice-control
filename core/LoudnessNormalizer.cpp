@@ -96,18 +96,23 @@ double LoudnessNormalizer::measureIntegratedLufs(const AudioBuffer& buffer) cons
     return loudnessOf(sumRel / nRel);
 }
 
-void LoudnessNormalizer::process(AudioBuffer& buffer) {
+double LoudnessNormalizer::gainFor(double measured, double target, double amount, double calibrationDb,
+                                   double intensityMakeupDb) {
+    // At zero matching, undo the input trim and restore compression loss.
+    // Full matching already corrects that loss, so never add makeup twice.
+    const double compensated = intensityMakeupDb - calibrationDb;
+    const double match = std::isfinite(measured) ? std::clamp(target - measured, -30.0, 30.0) : 0.0;
+    return compensated + std::clamp(amount, 0.0, 1.0) * (match - compensated);
+}
+
+void LoudnessNormalizer::process(AudioBuffer& buffer, double amount, double calibrationDb,
+                                   double intensityMakeupDb) {
     const double measured = measureIntegratedLufs(buffer);
     lastInputLufs_ = measured;
 
-    if (!std::isfinite(measured)) {
-        lastAppliedGainDb_ = 0.0; // silence: leave untouched
-        return;
-    }
 
     // Corrective gain, clamped to avoid blowing up near-silent material.
-    double gainDb = targetLufs_ - measured;
-    gainDb = std::clamp(gainDb, -30.0, 30.0);
+    const double gainDb = gainFor(measured, targetLufs_, amount, calibrationDb, intensityMakeupDb);
     lastAppliedGainDb_ = gainDb;
 
     const double g = std::pow(10.0, gainDb / 20.0);
