@@ -57,7 +57,7 @@ float SpectrumResult::dbAt(double freqHz) const {
          + binDb[static_cast<std::size_t>(k + 1)] * frac;
 }
 
-SpectrumResult SpectrumAnalyzer::analyze(const AudioBuffer& buffer, int fftOrder) {
+SpectrumResult SpectrumAnalyzer::analyze(const AudioBuffer& buffer, int fftOrder, std::size_t maxWindows) {
     SpectrumResult result;
     result.sampleRate = static_cast<double>(buffer.sampleRate);
 
@@ -66,6 +66,24 @@ SpectrumResult SpectrumAnalyzer::analyze(const AudioBuffer& buffer, int fftOrder
     const std::size_t fftSize = static_cast<std::size_t>(1) << fftOrder;
     result.fftSize = static_cast<int>(fftSize);
     if (channels == 0 || frames < fftSize) return result;
+
+    // A recurrent peak ceiling is evidence of prior limiting. Measure on
+    // the input rather than inferring dynamics from the average spectrum.
+    const std::size_t block = std::max(1, buffer.sampleRate / 10);
+    if (!maxWindows && frames / block >= 100) {
+        std::vector<float> peaks(frames / block, 0.0f);
+        for (const auto& channel : buffer.channels)
+            for (std::size_t i = 0; i < peaks.size(); ++i)
+                for (std::size_t j = i * block; j < (i + 1) * block; ++j)
+                    peaks[i] = std::max(peaks[i], std::abs(channel[j]));
+        const float peak = *std::max_element(peaks.begin(), peaks.end());
+        if (peak > 0) {
+            const float floor = peak * std::pow(10.0f, -1.0f / 20.0f);
+            const auto count = std::count_if(peaks.begin(), peaks.end(),
+                                             [floor](float p) { return p >= floor; });
+            result.nearPeakFraction = static_cast<double>(count) / peaks.size();
+        }
+    }
 
     // Hann window.
     std::vector<double> window(fftSize);
@@ -78,10 +96,14 @@ SpectrumResult SpectrumAnalyzer::analyze(const AudioBuffer& buffer, int fftOrder
     const std::size_t halfBins = fftSize / 2;
     std::vector<double> accum(halfBins, 0.0);
     const std::size_t hop = fftSize / 2;
-    std::size_t windows = 0;
+    const auto available = 1 + (frames - fftSize) / hop;
+    const auto windows = maxWindows ? std::min(maxWindows, available) : available;
 
     std::vector<std::complex<double>> buf(fftSize);
-    for (std::size_t start = 0; start + fftSize <= frames; start += hop) {
+    for (std::size_t iWindow = 0; iWindow < windows; ++iWindow) {
+        const auto index = windows == available ? iWindow
+            : iWindow * (available - 1) / std::max<std::size_t>(1, windows - 1);
+        const auto start = index * hop;
         for (std::size_t i = 0; i < fftSize; ++i) {
             double mono = 0.0;
             for (int ch = 0; ch < channels; ++ch)
@@ -92,9 +114,7 @@ SpectrumResult SpectrumAnalyzer::analyze(const AudioBuffer& buffer, int fftOrder
         fft(buf);
         for (std::size_t k = 0; k < halfBins; ++k)
             accum[k] += std::norm(buf[k]); // |X|^2
-        ++windows;
     }
-    if (windows == 0) return result;
 
     const double norm = 1.0 / (static_cast<double>(windows) * winPow);
     result.binPower.resize(halfBins);

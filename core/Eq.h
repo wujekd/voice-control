@@ -19,8 +19,11 @@ struct EqBand {
 // Manual tonal character (was ToneEq). Applied as offsets on top of auto-EQ.
 enum class Tone { Natural, Warm, Crisp };
 
-std::vector<EqBand> tonePresetBands(Tone tone);
-std::vector<EqBand> toneAmountBands(double amount);
+struct PitchResult;
+// Select once at load. Zero retains the original fixed Tone shelves.
+double tonePitchHz(const PitchResult& pitch);
+std::vector<EqBand> tonePresetBands(Tone tone, double pitchHz = 0.0);
+std::vector<EqBand> toneAmountBands(double amount, double pitchHz = 0.0);
 
 // Derives wide corrective EQ from a whole-file average spectrum. Balances the
 // low / low-mid / presence / air regions against the speech "core" band,
