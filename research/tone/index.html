@@ -1,0 +1,78 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Voice Control · Tone listening room</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101718;color:#f0f3eb;font:16px/1.5 system-ui}main{max-width:940px;margin:4vh auto;padding:0 20px}
+header,.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header{justify-content:space-between}small,a,label{color:#a7bfba;font-size:14px}h1{font-size:clamp(28px,5vw,46px);margin:8px 0 20px;letter-spacing:-.04em}b{color:#93e5c4}section{padding:22px;border:1px solid #344546;border-radius:18px;background:#182223;margin:14px 0}
+button,select{cursor:pointer;border:1px solid #435453;border-radius:9px;color:inherit;background:#223131;padding:12px;font:inherit;max-width:100%}button{flex:1}button[aria-pressed=true],#play{background:#a3efd0;color:#122724;border-color:transparent}button:disabled{opacity:.4}button:hover{border-color:white}input{flex:5;min-width:100px;accent-color:#91dfbf}
+.row+.row{margin-top:16px}#source{width:100%}#stats{margin-top:8px;color:#bed3cb}#status{margin:12px 0 0;display:block}svg{display:block;width:100%;margin-top:10px}#old{color:#ffb584}#new{color:#93e5c4}#graphMode{margin-left:auto;font-size:14px;padding:7px}output{font-variant-numeric:tabular-nums}p{margin:8px 0}#gain{font-size:14px} @media(max-width:620px){section{padding:12px}button{font-size:14px;padding:9px}.row{gap:6px}}
+</style>
+<main><header><b>VOICE CONTROL　/　DSP REVIEW</b><a href="measurements.csv">Download measurements ↓</a></header>
+<h1>Pitch-adaptive Tone</h1>
+<label for="source">Recording · sorted by median pitch</label><select id="source"></select><div id="stats"></div>
+<section><div class="row" id="versions"><button data-v="dry">Original</button><button data-v="ref">Reference</button><button data-v="old">A · Current</button><button data-v="new">B · Adaptive</button></div>
+<div class="row" id="tones"><button data-t="-100">Warm 100%</button><button data-t="-50">Warm 50%</button><button data-t="0">Neutral</button><button data-t="50">Crisp 50%</button><button data-t="100">Crisp 100%</button></div>
+<div class="row"><button id="play" disabled>Play</button><input id="seek" aria-label="Playback position" type="range" min="0" max="14" step=".01" value="0"><output id="time">0.0 s</output></div><small id="status" role="status"></small></section>
+<section><div class="row"><span id="old"></span><span id="new"></span><select id="graphMode" aria-label="Graph"><option>Tone only</option><option>High-pass + Auto-EQ + Tone</option></select></div>
+<svg viewBox="0 0 800 235" id="plot" role="img" aria-label="Filter response in dB by frequency in Hz"></svg>
+<div id="gain"></div></section>
+<small>Space plays or pauses. A and B switch versions at the same instant in the loop. Tone buttons select the processed signal. The graphs compare A and B even while you audition the source or reference. Processing uses the whole recording. Playback uses matched excerpts of up to 14 seconds.</small></main>
+<script src="takes.js"></script><script>
+const el=id=>document.getElementById(id), ctx=new AudioContext(),src=el('source'),seek=el('seek')
+let tone=-100,v='new',buffers={},nodes={},start=0,offset=0,duration=0,playing=false,curves,target,loader
+for(const [k,f,c,g] of takes)src.add(new Option(k.replaceAll('_',' ')+'  ·  '+f+' Hz  /  '+g,k))
+function position(){return playing?(ctx.currentTime-start+offset)%duration:offset}
+function stop(){offset=position();playing=false;for(const [s] of Object.values(nodes))s.stop();nodes={};el('play').textContent='Play'}
+function run(){
+ start=ctx.currentTime+.03
+ for(const [key,buffer] of Object.entries(buffers)){
+  const s=ctx.createBufferSource(),g=ctx.createGain();s.buffer=buffer;s.loop=true;g.gain.value=0;s.connect(g).connect(ctx.destination);s.start(start,offset);nodes[key]=[s,g]
+ }
+ playing=true;el('play').textContent='Pause';update()
+}
+el('play').onclick=()=>{ctx.resume();playing?stop():run()}
+seek.oninput=()=>{let resume=playing;stop();offset=+seek.value%duration;if(resume)run()}
+function tick(){let t=Math.max(0,position());seek.value=t;el('time').value=t.toFixed(1)+' s';requestAnimationFrame(tick)}tick()
+function update(){
+ const active=v=='dry'||v=='ref'?v:tone===0?'old0':v+tone
+ for(const [key,[s,g]] of Object.entries(nodes))g.gain.setTargetAtTime(+(key===active),ctx.currentTime,.004)
+ document.querySelectorAll('[data-v]').forEach(btn=>btn.setAttribute('aria-pressed',btn.dataset.v===v))
+ document.querySelectorAll('[data-t]').forEach(btn=>btn.setAttribute('aria-pressed',+btn.dataset.t===tone))
+ if(!curves)return
+ el('status').textContent='Loop · '+duration.toFixed(1)+' s　/　Matched to '+target.toFixed(1)+' LUFS　/　'+({old:'Current',new:'Adaptive',dry:'Original',ref:'Reference'})[v]
+ const f=takes.find(r=>r[0]==src.value)[1],mode=el('graphMode').selectedIndex,x=h=>45+735*Math.log10(h/20)/3,y=db=>mode?72-db*11:115-db*19
+ let svg='<defs><clipPath id="frame"><rect x="45" y="6" width="735" height="196"/></clipPath></defs>'
+ function line(a,b,c,d,txt,tx,ty){svg+='<path stroke="#415553" d="M'+a+' '+b+'L'+c+' '+d+'"/><text fill="#bed3cb" font-size="14" x="'+tx+'" y="'+ty+'">'+txt+'</text>'}
+ for(let h of [20,50,100,200,500,1000,2000,5000,10000,20000])line(x(h),6,x(h),202,h>=1000?h/1000+'k':h,x(h)-10,224)
+ for(let db of mode?[4,0,-4,-8,-11]:[4,2,0,-2,-4])line(45,y(db),780,y(db),db,12,y(db)+5)
+ svg+='<path stroke="white" stroke-dasharray="3 5" d="M'+x(f)+' 6v196"/><text x="'+(x(f)+5)+'" y="19" fill="white">F0</text>'
+ let gain='Tone gain at F0 / 2F0 / 3F0 in dB'
+ for(const m of ['old','new']){
+  const [values,points]=curves[m+tone],label=m==='old'?'A':'B'
+  el(m).textContent=label+' · '+(tone?Math.round(values[0])+' Hz':'Bypass')
+  gain+='　 '+label+'　'+values.slice(1).map(a=>a.toFixed(2)).join(' / ')
+  svg+='<polyline clip-path="url(#frame)" fill="none" stroke="'+(m==='old'?'#ffb584':'#93e5c4')+'" stroke-width="3" '+(m==='new'?'stroke-dasharray="7 4"':'')+' points="'+points.map((p,i)=>(45+i*735/240)+','+y(p[mode])).join(' ')+'"/>'
+ }
+ el('plot').innerHTML=svg;el('gain').textContent=gain
+}
+el('graphMode').onchange=update
+el('versions').onclick=e=>{if(e.target.dataset.v){v=e.target.dataset.v;update()}}
+el('tones').onclick=e=>{if(e.target.dataset.t){tone=+e.target.dataset.t;if(v==='dry'||v==='ref')v='new';update()}}
+document.onkeydown=e=>{if(e.target.tagName==='SELECT'||e.repeat)return;if(e.code==='Space'){e.preventDefault();el('play').click()}if(['KeyA','KeyB'].includes(e.code)){v=e.code==='KeyA'?'old':'new';update()}}
+async function loadTake([k,data,graph,lu]){
+ if(src.value!==k)return
+ try{
+ const decoded=await Promise.all(Object.entries(data).map(async([key,str])=>[key,await ctx.decodeAudioData(Uint8Array.from(atob(str),ch=>ch.charCodeAt(0)).buffer)]))
+ if(src.value!==k)return
+ buffers=Object.fromEntries(decoded);curves=graph;target=lu;duration=seek.max=buffers.dry.duration
+ el('play').disabled=seek.disabled=false;update()
+ }catch(e){el('status').textContent='Audio decoding failed. '+e.message}
+}
+src.onchange=()=>{
+ stop();offset=0;buffers={};curves=null;v='new';el('play').disabled=seek.disabled=true
+ const [k,f,c,g,p10,p90]=takes.find(r=>r[0]==src.value)
+ document.querySelector('[data-v=ref]').disabled=g==='extra'
+ el('stats').textContent='Median '+f+' Hz　 ·　 P10–P90 '+p10+'–'+p90+' Hz　 ·　 '+c+'% voiced'
+ el('status').textContent='Loading synchronized audio…';el('plot').innerHTML='';for(let id of ['gain','old','new'])el(id).textContent=''
+ if(loader)loader.remove();loader=document.createElement('script');loader.src=k+'.js';loader.onerror=()=>el('status').textContent='Missing local audio file';document.body.append(loader)
+};src.onchange()
+</script></html>
