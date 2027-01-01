@@ -13,9 +13,9 @@ public:
     // Decodes the input's audio to a 48 kHz stereo 32-bit float WAV.
     void extractAudio(const std::string& inputVideo, const std::string& outWav);
 
-    // Copies the input's video stream untouched and muxes in the new audio.
+    // Copies or explicitly encodes the video as H.264 and muxes in the new audio.
     void remux(const std::string& inputVideo, const std::string& inWav,
-               const std::string& outputVideo);
+               const std::string& outputVideo, bool h264 = false);
 
     // Transcodes a WAV to another audio file; codec is inferred from the
     // output extension (used when the source had no video to mux into).

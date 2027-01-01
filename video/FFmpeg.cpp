@@ -1,6 +1,7 @@
 #include "FFmpeg.h"
 
 #include <cstdlib>
+#include <cctype>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -61,13 +62,21 @@ void FFmpeg::extractAudio(const std::string& inputVideo, const std::string& outW
 }
 
 void FFmpeg::remux(const std::string& inputVideo, const std::string& inWav,
-                   const std::string& outputVideo) {
+                   const std::string& outputVideo, bool h264) {
+    std::string ext = std::filesystem::path(outputVideo).extension().string();
+    for (auto& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    const std::string video = h264
+        ? " -vf 'pad=ceil(iw/2)*2:ceil(ih/2)*2' -pix_fmt yuv420p -c:v h264_videotoolbox -allow_sw 1 -b:v 12M"
+        : " -c:v copy";
+    const std::string audio = ext == ".webm" ? "libopus" : ext == ".avi" ? "libmp3lame" : "aac";
     run("-i " + sh(inputVideo) + " -i " + sh(inWav) +
-        " -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 192k -shortest " + sh(outputVideo));
+        " -map 0:v:0 -map 1:a:0" + video + " -c:a " + audio + " -b:a 192k " + sh(outputVideo));
 }
 
 void FFmpeg::encodeAudio(const std::string& inWav, const std::string& outAudio) {
-    run("-i " + sh(inWav) + " " + sh(outAudio));
+    const auto ext = std::filesystem::path(outAudio).extension();
+    const auto codec = ext == ".ogg" || ext == ".opus" ? " -c:a libopus " : " ";
+    run("-i " + sh(inWav) + codec + sh(outAudio));
 }
 
 } // namespace vc
